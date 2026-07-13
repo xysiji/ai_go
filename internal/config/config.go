@@ -17,6 +17,24 @@ const (
 	defaultLLMModel        = "deepseek-v4-flash"
 	defaultLLMTimeout      = 30 * time.Second
 	defaultLLMMaxTokens    = 512
+	defaultMySQLHost       = "127.0.0.1"
+	defaultMySQLPort       = 3306
+	defaultMySQLDatabase   = "ai_go"
+	defaultMySQLUser       = "ai_go"
+	defaultMySQLTimeout    = 10 * time.Second
+	defaultMySQLMaxOpen    = 10
+	defaultMySQLMaxIdle    = 5
+	defaultMySQLLifetime   = 30 * time.Minute
+	defaultContextMessages = 20
+	defaultContextTokens   = 4096
+	defaultMessageOverhead = 4
+	defaultRedisHost       = "127.0.0.1"
+	defaultRedisPort       = 6379
+	defaultRedisDB         = 0
+	defaultRedisTimeout    = 3 * time.Second
+	defaultRedisOperation  = 300 * time.Millisecond
+	defaultRedisPoolSize   = 10
+	defaultRedisContextTTL = 30 * time.Minute
 )
 
 const (
@@ -33,6 +51,35 @@ type LLMConfig struct {
 	MaxTokens int
 }
 
+type MySQLConfig struct {
+	Host            string
+	Port            int
+	Database        string
+	User            string
+	Password        string
+	ConnectTimeout  time.Duration
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+}
+
+type ContextConfig struct {
+	MaxHistoryMessages int
+	MaxInputTokens     int
+	MessageOverhead    int
+}
+
+type RedisConfig struct {
+	Host             string
+	Port             int
+	Password         string
+	DB               int
+	ConnectTimeout   time.Duration
+	OperationTimeout time.Duration
+	PoolSize         int
+	ContextTTL       time.Duration
+}
+
 type Config struct {
 	AppName         string
 	HTTPHost        string
@@ -40,6 +87,9 @@ type Config struct {
 	LogLevel        string
 	ShutdownTimeout time.Duration
 	LLM             LLMConfig
+	MySQL           MySQLConfig
+	Context         ContextConfig
+	Redis           RedisConfig
 }
 
 // Load reads configuration from environment variables and validates it.
@@ -79,6 +129,18 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	mySQLConfig, err := loadMySQLConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	contextConfig, err := loadContextConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	redisConfig, err := loadRedisConfig()
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		AppName:         appName,
@@ -87,6 +149,118 @@ func Load() (Config, error) {
 		LogLevel:        logLevel,
 		ShutdownTimeout: shutdownTimeout,
 		LLM:             llmConfig,
+		MySQL:           mySQLConfig,
+		Context:         contextConfig,
+		Redis:           redisConfig,
+	}, nil
+}
+
+func loadRedisConfig() (RedisConfig, error) {
+	port, err := parsePositiveInt("REDIS_PORT", defaultRedisPort)
+	if err != nil || port > 65535 {
+		return RedisConfig{}, fmt.Errorf("REDIS_PORT must be an integer between 1 and 65535")
+	}
+	password, err := required("REDIS_PASSWORD")
+	if err != nil {
+		return RedisConfig{}, err
+	}
+	database, err := parseNonNegativeInt("REDIS_DB", defaultRedisDB)
+	if err != nil {
+		return RedisConfig{}, err
+	}
+	timeoutText := optional("REDIS_CONNECT_TIMEOUT", defaultRedisTimeout.String())
+	timeout, err := time.ParseDuration(timeoutText)
+	if err != nil || timeout <= 0 {
+		return RedisConfig{}, fmt.Errorf("REDIS_CONNECT_TIMEOUT must be a positive duration")
+	}
+	operationText := optional("REDIS_OPERATION_TIMEOUT", defaultRedisOperation.String())
+	operationTimeout, err := time.ParseDuration(operationText)
+	if err != nil || operationTimeout <= 0 {
+		return RedisConfig{}, fmt.Errorf("REDIS_OPERATION_TIMEOUT must be a positive duration")
+	}
+	poolSize, err := parsePositiveInt("REDIS_POOL_SIZE", defaultRedisPoolSize)
+	if err != nil {
+		return RedisConfig{}, err
+	}
+	ttlText := optional("REDIS_CONTEXT_TTL", defaultRedisContextTTL.String())
+	ttl, err := time.ParseDuration(ttlText)
+	if err != nil || ttl <= 0 {
+		return RedisConfig{}, fmt.Errorf("REDIS_CONTEXT_TTL must be a positive duration")
+	}
+	return RedisConfig{
+		Host:             optional("REDIS_HOST", defaultRedisHost),
+		Port:             port,
+		Password:         password,
+		DB:               database,
+		ConnectTimeout:   timeout,
+		OperationTimeout: operationTimeout,
+		PoolSize:         poolSize,
+		ContextTTL:       ttl,
+	}, nil
+}
+
+func loadContextConfig() (ContextConfig, error) {
+	maxMessages, err := parseNonNegativeInt("CONTEXT_MAX_HISTORY_MESSAGES", defaultContextMessages)
+	if err != nil {
+		return ContextConfig{}, err
+	}
+	maxTokens, err := parsePositiveInt("CONTEXT_MAX_INPUT_TOKENS", defaultContextTokens)
+	if err != nil {
+		return ContextConfig{}, err
+	}
+	overhead, err := parseNonNegativeInt("CONTEXT_MESSAGE_OVERHEAD", defaultMessageOverhead)
+	if err != nil {
+		return ContextConfig{}, err
+	}
+	return ContextConfig{
+		MaxHistoryMessages: maxMessages,
+		MaxInputTokens:     maxTokens,
+		MessageOverhead:    overhead,
+	}, nil
+}
+
+func loadMySQLConfig() (MySQLConfig, error) {
+	port, err := parsePositiveInt("MYSQL_PORT", defaultMySQLPort)
+	if err != nil || port > 65535 {
+		return MySQLConfig{}, fmt.Errorf("MYSQL_PORT must be an integer between 1 and 65535")
+	}
+	password, err := required("MYSQL_PASSWORD")
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+
+	timeoutText := optional("MYSQL_CONNECT_TIMEOUT", defaultMySQLTimeout.String())
+	timeout, err := time.ParseDuration(timeoutText)
+	if err != nil || timeout <= 0 {
+		return MySQLConfig{}, fmt.Errorf("MYSQL_CONNECT_TIMEOUT must be a positive duration")
+	}
+	maxOpen, err := parsePositiveInt("MYSQL_MAX_OPEN_CONNS", defaultMySQLMaxOpen)
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+	maxIdle, err := parseNonNegativeInt("MYSQL_MAX_IDLE_CONNS", defaultMySQLMaxIdle)
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+	if maxIdle > maxOpen {
+		return MySQLConfig{}, fmt.Errorf("MYSQL_MAX_IDLE_CONNS must not exceed MYSQL_MAX_OPEN_CONNS")
+	}
+	lifetimeText := optional("MYSQL_CONN_MAX_LIFETIME", defaultMySQLLifetime.String())
+	lifetime, err := time.ParseDuration(lifetimeText)
+	if err != nil || lifetime <= 0 {
+		return MySQLConfig{}, fmt.Errorf("MYSQL_CONN_MAX_LIFETIME must be a positive duration")
+	}
+
+	return MySQLConfig{
+		Host:            optional("MYSQL_HOST", defaultMySQLHost),
+		Port:            port,
+		Database:        optional("MYSQL_DATABASE", defaultMySQLDatabase),
+		User:            optional("MYSQL_USER", defaultMySQLUser),
+		Password:        password,
+		ConnectTimeout:  timeout,
+		MaxOpenConns:    maxOpen,
+		MaxIdleConns:    maxIdle,
+		ConnMaxLifetime: lifetime,
 	}, nil
 }
 
@@ -149,6 +323,22 @@ func optional(name, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+func parsePositiveInt(name string, fallback int) (int, error) {
+	value, err := strconv.Atoi(optional(name, strconv.Itoa(fallback)))
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return value, nil
+}
+
+func parseNonNegativeInt(name string, fallback int) (int, error) {
+	value, err := strconv.Atoi(optional(name, strconv.Itoa(fallback)))
+	if err != nil || value < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return value, nil
 }
 
 func validLogLevel(level string) bool {

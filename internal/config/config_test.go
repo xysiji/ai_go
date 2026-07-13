@@ -7,6 +7,7 @@ import (
 )
 
 func TestLoad(t *testing.T) {
+	setRequiredEnvironment(t)
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("HTTP_HOST", "0.0.0.0")
@@ -36,9 +37,17 @@ func TestLoad(t *testing.T) {
 	if cfg.LLM.Provider != defaultLLMProvider {
 		t.Fatalf("LLM.Provider = %q, want %q", cfg.LLM.Provider, defaultLLMProvider)
 	}
+	if cfg.MySQL.Host != defaultMySQLHost || cfg.MySQL.Port != defaultMySQLPort {
+		t.Fatalf("MySQL address = %s:%d", cfg.MySQL.Host, cfg.MySQL.Port)
+	}
+	if cfg.Context.MaxHistoryMessages != defaultContextMessages ||
+		cfg.Context.MaxInputTokens != defaultContextTokens {
+		t.Fatalf("Context defaults = %+v", cfg.Context)
+	}
 }
 
 func TestLoadUsesOptionalDefaults(t *testing.T) {
+	setRequiredEnvironment(t)
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("HTTP_HOST", "")
@@ -62,6 +71,7 @@ func TestLoadUsesOptionalDefaults(t *testing.T) {
 }
 
 func TestLoadDeepSeekConfig(t *testing.T) {
+	setRequiredEnvironment(t)
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("LLM_PROVIDER", "deepseek")
@@ -97,6 +107,7 @@ func TestLoadDeepSeekConfig(t *testing.T) {
 }
 
 func TestLoadRequiresAPIKeyForDeepSeek(t *testing.T) {
+	setRequiredEnvironment(t)
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("LLM_PROVIDER", "deepseek")
@@ -109,6 +120,7 @@ func TestLoadRequiresAPIKeyForDeepSeek(t *testing.T) {
 }
 
 func TestLoadRejectsUnknownLLMProvider(t *testing.T) {
+	setRequiredEnvironment(t)
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("LLM_PROVIDER", "unknown")
@@ -130,6 +142,7 @@ func TestLoadRejectsMissingRequiredValues(t *testing.T) {
 }
 
 func TestLoadRejectsInvalidPort(t *testing.T) {
+	setRequiredEnvironment(t)
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "70000")
 
@@ -137,4 +150,129 @@ func TestLoadRejectsInvalidPort(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "HTTP_PORT") {
 		t.Fatalf("Load() error = %v, want invalid HTTP_PORT error", err)
 	}
+}
+
+func TestLoadMySQLConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("MYSQL_HOST", "db.internal")
+	t.Setenv("MYSQL_PORT", "3307")
+	t.Setenv("MYSQL_DATABASE", "chat_test")
+	t.Setenv("MYSQL_USER", "tester")
+	t.Setenv("MYSQL_CONNECT_TIMEOUT", "4s")
+	t.Setenv("MYSQL_MAX_OPEN_CONNS", "8")
+	t.Setenv("MYSQL_MAX_IDLE_CONNS", "3")
+	t.Setenv("MYSQL_CONN_MAX_LIFETIME", "15m")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.MySQL.Host != "db.internal" || cfg.MySQL.Port != 3307 {
+		t.Fatalf("MySQL address = %s:%d", cfg.MySQL.Host, cfg.MySQL.Port)
+	}
+	if cfg.MySQL.Database != "chat_test" || cfg.MySQL.User != "tester" {
+		t.Fatalf("MySQL identity = %s/%s", cfg.MySQL.Database, cfg.MySQL.User)
+	}
+	if cfg.MySQL.ConnectTimeout != 4*time.Second || cfg.MySQL.ConnMaxLifetime != 15*time.Minute {
+		t.Fatalf("MySQL durations = %s/%s", cfg.MySQL.ConnectTimeout, cfg.MySQL.ConnMaxLifetime)
+	}
+	if cfg.MySQL.MaxOpenConns != 8 || cfg.MySQL.MaxIdleConns != 3 {
+		t.Fatalf("MySQL pool = %d/%d", cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	}
+}
+
+func TestLoadRequiresMySQLPassword(t *testing.T) {
+	t.Setenv("APP_NAME", "ai_go")
+	t.Setenv("HTTP_PORT", "8080")
+	t.Setenv("MYSQL_PASSWORD", "")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "MYSQL_PASSWORD") {
+		t.Fatalf("Load() error = %v, want missing MYSQL_PASSWORD error", err)
+	}
+}
+
+func TestLoadRejectsInvalidMySQLPool(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("MYSQL_MAX_OPEN_CONNS", "2")
+	t.Setenv("MYSQL_MAX_IDLE_CONNS", "3")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "MYSQL_MAX_IDLE_CONNS") {
+		t.Fatalf("Load() error = %v, want invalid MySQL pool error", err)
+	}
+}
+
+func TestLoadContextConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("CONTEXT_MAX_HISTORY_MESSAGES", "6")
+	t.Setenv("CONTEXT_MAX_INPUT_TOKENS", "512")
+	t.Setenv("CONTEXT_MESSAGE_OVERHEAD", "3")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Context.MaxHistoryMessages != 6 ||
+		cfg.Context.MaxInputTokens != 512 ||
+		cfg.Context.MessageOverhead != 3 {
+		t.Fatalf("Context = %+v", cfg.Context)
+	}
+}
+
+func TestLoadRedisConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("REDIS_HOST", "cache.internal")
+	t.Setenv("REDIS_PORT", "6380")
+	t.Setenv("REDIS_DB", "2")
+	t.Setenv("REDIS_CONNECT_TIMEOUT", "2s")
+	t.Setenv("REDIS_OPERATION_TIMEOUT", "150ms")
+	t.Setenv("REDIS_POOL_SIZE", "6")
+	t.Setenv("REDIS_CONTEXT_TTL", "45m")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Redis.Host != "cache.internal" || cfg.Redis.Port != 6380 || cfg.Redis.DB != 2 {
+		t.Fatalf("Redis address = %+v", cfg.Redis)
+	}
+	if cfg.Redis.ConnectTimeout != 2*time.Second ||
+		cfg.Redis.OperationTimeout != 150*time.Millisecond ||
+		cfg.Redis.ContextTTL != 45*time.Minute {
+		t.Fatalf("Redis durations = %+v", cfg.Redis)
+	}
+	if cfg.Redis.PoolSize != 6 {
+		t.Fatalf("Redis pool size = %d", cfg.Redis.PoolSize)
+	}
+}
+
+func TestLoadRequiresRedisPassword(t *testing.T) {
+	t.Setenv("APP_NAME", "ai_go")
+	t.Setenv("HTTP_PORT", "8080")
+	t.Setenv("MYSQL_PASSWORD", "test-password")
+	t.Setenv("REDIS_PASSWORD", "")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "REDIS_PASSWORD") {
+		t.Fatalf("Load() error = %v, want missing REDIS_PASSWORD error", err)
+	}
+}
+
+func TestLoadRejectsInvalidContextBudget(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("CONTEXT_MAX_INPUT_TOKENS", "0")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "CONTEXT_MAX_INPUT_TOKENS") {
+		t.Fatalf("Load() error = %v, want invalid context budget error", err)
+	}
+}
+
+func setRequiredEnvironment(t *testing.T) {
+	t.Helper()
+	t.Setenv("APP_NAME", "ai_go")
+	t.Setenv("HTTP_PORT", "8080")
+	t.Setenv("MYSQL_PASSWORD", "test-password")
+	t.Setenv("REDIS_PASSWORD", "test-password")
 }

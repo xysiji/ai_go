@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"ai_go/internal/conversation"
+	"ai_go/internal/grounding"
 	"ai_go/internal/llm"
 )
 
@@ -50,7 +51,9 @@ func TestSessionRoutesCreateListAndReadMessages(t *testing.T) {
 
 func TestSessionStreamReturnsMetadataDeltaAndDone(t *testing.T) {
 	service := &stubSessionService{prepared: &stubPreparedStream{
-		metadata: conversation.StreamMetadata{SessionID: 7, UserMessageID: 10, AssistantMessageID: 11},
+		metadata: conversation.StreamMetadata{
+			SessionID: 7, UserMessageID: 10, AssistantMessageID: 11, Model: "fake",
+		},
 		events: []llm.StreamEvent{
 			{Type: llm.EventTextDelta, TextDelta: "你好"},
 			{Type: llm.EventCompleted, FinishReason: "stop"},
@@ -73,6 +76,7 @@ func TestSessionStreamReturnsMetadataDeltaAndDone(t *testing.T) {
 	assertSSEOrdered(t, response.Body.String(),
 		"event: meta",
 		`"provider":"fake"`,
+		`"model":"fake"`,
 		`"session_id":7`,
 		`"user_message_id":10`,
 		`"assistant_message_id":11`,
@@ -83,6 +87,45 @@ func TestSessionStreamReturnsMetadataDeltaAndDone(t *testing.T) {
 	)
 	if service.question != "测试" || service.sessionID != 7 {
 		t.Fatalf("PrepareStream() input = %d %q", service.sessionID, service.question)
+	}
+	if service.options.UseRAG {
+		t.Fatal("ordinary stream unexpectedly enabled RAG")
+	}
+}
+
+func TestSessionStreamReturnsRAGSourcesAndValidatedCitations(t *testing.T) {
+	service := &stubSessionService{prepared: &stubPreparedStream{
+		metadata: conversation.StreamMetadata{
+			SessionID: 7, UserMessageID: 10, AssistantMessageID: 11, UseRAG: true, Model: "fake",
+		},
+		sources:        []grounding.Source{{ID: "KB-1", ChunkID: "chunk-1", Filename: "roadmap.md", Snippet: "Redis cache", Content: "full private content"}},
+		citedSourceIDs: []string{"KB-1"},
+		events: []llm.StreamEvent{
+			{Type: llm.EventTextDelta, TextDelta: "answer [KB-1]"},
+			{Type: llm.EventCompleted, FinishReason: "stop"},
+		},
+	}}
+	router := newSessionTestRouter(t, service)
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/sessions/7/stream",
+		strings.NewReader(`{"question":"Redis?","use_rag":true}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK || !service.options.UseRAG {
+		t.Fatalf("RAG response = %d %s, options=%+v", response.Code, response.Body.String(), service.options)
+	}
+	assertSSEOrdered(t, response.Body.String(),
+		"event: meta", `"use_rag":true`,
+		"event: sources", `"retrieved_sources"`, `"id":"KB-1"`, `"filename":"roadmap.md"`,
+		"event: delta", "answer [KB-1]",
+		"event: done", `"cited_source_ids":["KB-1"]`,
+	)
+	if strings.Contains(response.Body.String(), "full private content") {
+		t.Fatal("sources event leaked full source content")
 	}
 }
 
@@ -98,6 +141,7 @@ func TestSessionStreamReturnsErrorsBeforeSSE(t *testing.T) {
 		{name: "not found", path: "/api/v1/sessions/99/stream", prepareErr: conversation.ErrSessionNotFound, status: 404, code: "SESSION_NOT_FOUND"},
 		{name: "busy", path: "/api/v1/sessions/7/stream", prepareErr: conversation.ErrSessionBusy, status: 409, code: "SESSION_BUSY"},
 		{name: "question too large", path: "/api/v1/sessions/7/stream", prepareErr: conversation.ErrQuestionTooLarge, status: 400, code: "INVALID_REQUEST"},
+		{name: "RAG unavailable", path: "/api/v1/sessions/7/stream", prepareErr: conversation.ErrRAGUnavailable, status: 503, code: "RAG_UNAVAILABLE"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -158,6 +202,7 @@ type stubSessionService struct {
 	prepareErr error
 	sessionID  uint64
 	question   string
+	options    conversation.StreamOptions
 }
 
 func (s *stubSessionService) CreateSession(context.Context, string) (conversation.Session, error) {
@@ -172,13 +217,15 @@ func (s *stubSessionService) ListMessages(context.Context, uint64) ([]conversati
 	return s.messages, nil
 }
 
-func (s *stubSessionService) PrepareStream(
+func (s *stubSessionService) PrepareStreamWithOptions(
 	_ context.Context,
 	sessionID uint64,
 	question string,
+	options conversation.StreamOptions,
 ) (conversation.PreparedStream, error) {
 	s.sessionID = sessionID
 	s.question = question
+	s.options = options
 	if s.prepareErr != nil {
 		return nil, s.prepareErr
 	}
@@ -189,13 +236,21 @@ func (s *stubSessionService) PrepareStream(
 }
 
 type stubPreparedStream struct {
-	metadata conversation.StreamMetadata
-	events   []llm.StreamEvent
-	runErr   error
-	aborted  bool
+	metadata       conversation.StreamMetadata
+	events         []llm.StreamEvent
+	runErr         error
+	aborted        bool
+	sources        []grounding.Source
+	citedSourceIDs []string
 }
 
 func (s *stubPreparedStream) Metadata() conversation.StreamMetadata { return s.metadata }
+func (s *stubPreparedStream) Sources() []grounding.Source {
+	return append([]grounding.Source(nil), s.sources...)
+}
+func (s *stubPreparedStream) CitedSourceIDs() []string {
+	return append([]string(nil), s.citedSourceIDs...)
+}
 func (s *stubPreparedStream) Run(_ context.Context, emit func(llm.StreamEvent) error) error {
 	for _, event := range s.events {
 		if err := emit(event); err != nil {

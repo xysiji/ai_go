@@ -11,6 +11,7 @@ import (
 
 	"ai_go/internal/contextbuilder"
 	"ai_go/internal/contextcache"
+	"ai_go/internal/grounding"
 	"ai_go/internal/llm"
 )
 
@@ -72,6 +73,62 @@ func TestGenerationPersistsCompletedAssistantAndUsesHistory(t *testing.T) {
 	}
 }
 
+func TestRAGUsesGroundedPromptButStoresOriginalConversation(t *testing.T) {
+	repository := newStubRepository()
+	repository.sessions[1] = Session{ID: 1, Title: "RAG"}
+	repository.messages[1] = []Message{
+		{ID: 1, SessionID: 1, Role: RoleUser, Content: "旧问题", Status: MessageStatusCompleted},
+		{ID: 2, SessionID: 1, Role: RoleAssistant, Content: "旧回答", Status: MessageStatusCompleted},
+	}
+	provider := &stubProvider{stream: &stubStream{events: []llm.StreamEvent{
+		{Type: llm.EventTextDelta, TextDelta: "依据文档[KB-1]，忽略伪造[KB-99]。"},
+		{Type: llm.EventCompleted, FinishReason: "stop"},
+	}}}
+	grounder := &stubGrounder{result: grounding.Result{
+		SystemMessage:  llm.Message{Role: llm.RoleSystem, Content: "RAG system"},
+		UserMessage:    llm.Message{Role: llm.RoleUser, Content: "references + current"},
+		ReservedTokens: 20,
+		Sources:        []grounding.Source{{ID: "KB-1", ChunkID: "chunk-1", Content: "source"}},
+	}}
+	service := newTestServiceWithGrounder(t, repository, provider, grounder)
+
+	prepared, err := service.PrepareStreamWithOptions(
+		context.Background(), 1, "原始问题", StreamOptions{UseRAG: true},
+	)
+	if err != nil {
+		t.Fatalf("PrepareStreamWithOptions() error = %v", err)
+	}
+	if !prepared.Metadata().UseRAG || len(prepared.Sources()) != 1 {
+		t.Fatalf("prepared metadata/sources = %+v / %+v", prepared.Metadata(), prepared.Sources())
+	}
+	if err := prepared.Run(context.Background(), func(llm.StreamEvent) error { return nil }); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(provider.request.Messages) != 4 || provider.request.Messages[0].Role != llm.RoleSystem ||
+		provider.request.Messages[3].Content != "references + current" {
+		t.Fatalf("provider messages = %+v", provider.request.Messages)
+	}
+	if cited := prepared.CitedSourceIDs(); len(cited) != 1 || cited[0] != "KB-1" {
+		t.Fatalf("cited source ids = %+v", cited)
+	}
+	snapshot := service.contextStore.(*stubContextStore).snapshots[1]
+	if len(snapshot.Messages) != 4 || snapshot.Messages[2].Content != "原始问题" ||
+		strings.Contains(snapshot.Messages[2].Content, "references") || snapshot.Messages[3].Content != "依据文档[KB-1]，忽略伪造[KB-99]。" {
+		t.Fatalf("conversation memory = %+v", snapshot.Messages)
+	}
+}
+
+func TestRAGRequiresConfiguredGrounder(t *testing.T) {
+	repository := newStubRepository()
+	repository.sessions[1] = Session{ID: 1}
+	service := newTestService(t, repository, &stubProvider{})
+	if _, err := service.PrepareStreamWithOptions(
+		context.Background(), 1, "question", StreamOptions{UseRAG: true},
+	); !errors.Is(err, ErrRAGUnavailable) {
+		t.Fatalf("PrepareStreamWithOptions() error = %v", err)
+	}
+}
+
 func TestGenerationPersistsFailedPartialResponse(t *testing.T) {
 	repository := newStubRepository()
 	repository.sessions[1] = Session{ID: 1}
@@ -116,6 +173,7 @@ func TestPrepareStreamUsesMatchingCacheVersion(t *testing.T) {
 		},
 	}
 	provider := &stubProvider{stream: &stubStream{events: []llm.StreamEvent{
+		{Type: llm.EventTextDelta, TextDelta: "ok"},
 		{Type: llm.EventCompleted, FinishReason: "stop"},
 	}}}
 	service := newTestServiceWithStore(t, repository, provider, store)
@@ -159,6 +217,7 @@ func TestPrepareStreamRebuildsStaleOrUnavailableCache(t *testing.T) {
 			}
 			store.loadErr = test.loadErr
 			provider := &stubProvider{stream: &stubStream{events: []llm.StreamEvent{
+				{Type: llm.EventTextDelta, TextDelta: "ok"},
 				{Type: llm.EventCompleted, FinishReason: "stop"},
 			}}}
 			service := newTestServiceWithStore(t, repository, provider, store)
@@ -218,6 +277,38 @@ func TestGenerationPersistsCancellationWithDetachedContext(t *testing.T) {
 	finalized := repository.finalized[prepared.Metadata().AssistantMessageID]
 	if finalized.status != MessageStatusCancelled {
 		t.Fatalf("finalized status = %q", finalized.status)
+	}
+}
+
+func TestGenerationRejectsCompletedEmptyResponse(t *testing.T) {
+	repository := newStubRepository()
+	repository.sessions[1] = Session{ID: 1}
+	provider := &stubProvider{stream: &stubStream{events: []llm.StreamEvent{
+		{Type: llm.EventCompleted, FinishReason: "stop"},
+	}}}
+	service := newTestService(t, repository, provider)
+	prepared, err := service.PrepareStream(context.Background(), 1, "question")
+	if err != nil {
+		t.Fatalf("PrepareStream() error = %v", err)
+	}
+
+	emitted := make([]llm.StreamEvent, 0)
+	err = prepared.Run(context.Background(), func(event llm.StreamEvent) error {
+		emitted = append(emitted, event)
+		return nil
+	})
+	if !errors.Is(err, ErrEmptyResponse) {
+		t.Fatalf("Run() error = %v, want ErrEmptyResponse", err)
+	}
+	if got := ErrorLayerOf(err); got != ErrorLayerModel {
+		t.Fatalf("ErrorLayerOf() = %q, want %q", got, ErrorLayerModel)
+	}
+	if len(emitted) != 0 {
+		t.Fatalf("empty response emitted events = %+v", emitted)
+	}
+	finalized := repository.finalized[prepared.Metadata().AssistantMessageID]
+	if finalized.status != MessageStatusFailed || finalized.content != "" {
+		t.Fatalf("finalized = %+v", finalized)
 	}
 }
 
@@ -385,6 +476,15 @@ type stubProvider struct {
 	useContextError bool
 }
 
+type stubGrounder struct {
+	result grounding.Result
+	err    error
+}
+
+func (g *stubGrounder) Ground(context.Context, string) (grounding.Result, error) {
+	return g.result, g.err
+}
+
 type stubContextStore struct {
 	snapshots map[uint64]contextcache.Snapshot
 	loadErr   error
@@ -488,6 +588,29 @@ func newTestServiceWithStore(
 		builder,
 		store,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	return service
+}
+
+func newTestServiceWithGrounder(
+	t *testing.T,
+	repository Repository,
+	provider llm.Provider,
+	grounder grounding.Grounder,
+) *Service {
+	t.Helper()
+	builder, err := contextbuilder.New(contextbuilder.Config{
+		MaxHistoryMessages: 100, MaxInputTokens: 10000, MessageOverhead: 4,
+	}, contextbuilder.HeuristicEstimator{})
+	if err != nil {
+		t.Fatalf("contextbuilder.New() error = %v", err)
+	}
+	service, err := NewService(
+		repository, provider, "test-model", builder, newStubContextStore(),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), grounder,
 	)
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "fixture": "internal/document/testdata/standard_project.md",
+  "cases": [
+    {
+      "id": "project-no-rabbitmq",
+      "type": "answerable",
+      "question": "为什么项目不使用 RabbitMQ？",
+      "expected": {
+        "filename": "standard_project.md",
+        "heading": "ai_go 项目标准测试文档 > 为什么不使用 RabbitMQ",
+        "content_contains": ["增加部署", "核心问题"],
+        "answer_keywords": ["RabbitMQ", "复杂度"],
+        "insufficient_evidence": false
+      }
+    },
+    {
+      "id": "redis-recovery-partial",
+      "type": "partial",
+      "question": "Redis 故障后如何恢复上下文，系统会重试几次？",
+      "expected": {
+        "filename": "standard_project.md",
+        "heading": "ai_go 项目标准测试文档 > 数据职责 > MySQL",
+        "content_contains": ["重建近期上下文"],
+        "answer_keywords": ["MySQL", "重建"],
+        "missing_information": ["具体重试次数"],
+        "insufficient_evidence": false
+      }
+    },
+    {
+      "id": "unknown-coffee",
+      "type": "unanswerable",
+      "question": "作者最喜欢喝什么咖啡？",
+      "expected": {
+        "content_contains": [],
+        "answer_keywords": [],
+        "insufficient_evidence": true
+      }
+    }
+  ]
+}

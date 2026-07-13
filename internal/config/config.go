@@ -35,6 +35,25 @@ const (
 	defaultRedisOperation  = 300 * time.Millisecond
 	defaultRedisPoolSize   = 10
 	defaultRedisContextTTL = 30 * time.Minute
+	defaultDocumentRoot    = "uploads"
+	defaultDocumentBytes   = 5 * 1024 * 1024
+	defaultChunkSize       = 800
+	defaultChunkOverlap    = 120
+	defaultMinChunkSize    = 120
+	defaultChunkVersion    = "v1"
+	defaultEmbedding       = "fake"
+	defaultEmbeddingDim    = 128
+	defaultEmbeddingBatch  = 32
+	defaultVectorNamespace = "rag"
+	defaultVectorVersion   = "v1"
+	defaultVectorExact     = true
+	defaultVectorOperation = 10 * time.Second
+	defaultRAGAnswerMode   = "mixed"
+	defaultRAGCandidateK   = 8
+	defaultRAGTopK         = 4
+	defaultRAGSimilarity   = 0.20
+	defaultRAGNeighbors    = 1
+	defaultRAGMaxSources   = 8
 )
 
 const (
@@ -80,6 +99,37 @@ type RedisConfig struct {
 	ContextTTL       time.Duration
 }
 
+type DocumentConfig struct {
+	Root         string
+	MaxFileBytes int64
+	ChunkSize    int
+	ChunkOverlap int
+	MinChunkSize int
+	ChunkVersion string
+}
+
+type EmbeddingConfig struct {
+	Provider  string
+	Dimension int
+	BatchSize int
+}
+
+type VectorConfig struct {
+	Namespace        string
+	IndexVersion     string
+	ExactSearch      bool
+	OperationTimeout time.Duration
+}
+
+type RAGConfig struct {
+	AnswerMode     string
+	CandidateK     int
+	TopK           int
+	MinSimilarity  float64
+	NeighborWindow int
+	MaxSources     int
+}
+
 type Config struct {
 	AppName         string
 	HTTPHost        string
@@ -90,6 +140,10 @@ type Config struct {
 	MySQL           MySQLConfig
 	Context         ContextConfig
 	Redis           RedisConfig
+	Document        DocumentConfig
+	Embedding       EmbeddingConfig
+	Vector          VectorConfig
+	RAG             RAGConfig
 }
 
 // Load reads configuration from environment variables and validates it.
@@ -141,6 +195,22 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	documentConfig, err := loadDocumentConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	embeddingConfig, err := loadEmbeddingConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	vectorConfig, err := loadVectorConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	ragConfig, err := loadRAGConfig()
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		AppName:         appName,
@@ -152,6 +222,128 @@ func Load() (Config, error) {
 		MySQL:           mySQLConfig,
 		Context:         contextConfig,
 		Redis:           redisConfig,
+		Document:        documentConfig,
+		Embedding:       embeddingConfig,
+		Vector:          vectorConfig,
+		RAG:             ragConfig,
+	}, nil
+}
+
+func loadRAGConfig() (RAGConfig, error) {
+	mode := strings.ToLower(optional("RAG_ANSWER_MODE", defaultRAGAnswerMode))
+	if mode != "strict" && mode != "mixed" {
+		return RAGConfig{}, fmt.Errorf("RAG_ANSWER_MODE must be one of strict, mixed")
+	}
+	candidateK, err := parsePositiveInt("RAG_CANDIDATE_K", defaultRAGCandidateK)
+	if err != nil {
+		return RAGConfig{}, err
+	}
+	topK, err := parsePositiveInt("RAG_TOP_K", defaultRAGTopK)
+	if err != nil {
+		return RAGConfig{}, err
+	}
+	if candidateK < topK {
+		return RAGConfig{}, fmt.Errorf("RAG_CANDIDATE_K must not be smaller than RAG_TOP_K")
+	}
+	minSimilarity, err := strconv.ParseFloat(optional("RAG_MIN_SIMILARITY", strconv.FormatFloat(defaultRAGSimilarity, 'f', -1, 64)), 64)
+	if err != nil || minSimilarity < -1 || minSimilarity > 1 {
+		return RAGConfig{}, fmt.Errorf("RAG_MIN_SIMILARITY must be a number between -1 and 1")
+	}
+	neighborWindow, err := parseNonNegativeInt("RAG_NEIGHBOR_WINDOW", defaultRAGNeighbors)
+	if err != nil {
+		return RAGConfig{}, err
+	}
+	maxSources, err := parsePositiveInt("RAG_MAX_SOURCES", defaultRAGMaxSources)
+	if err != nil {
+		return RAGConfig{}, err
+	}
+	if maxSources < topK {
+		return RAGConfig{}, fmt.Errorf("RAG_MAX_SOURCES must not be smaller than RAG_TOP_K")
+	}
+	return RAGConfig{
+		AnswerMode: mode, CandidateK: candidateK, TopK: topK,
+		MinSimilarity: minSimilarity, NeighborWindow: neighborWindow, MaxSources: maxSources,
+	}, nil
+}
+
+func loadEmbeddingConfig() (EmbeddingConfig, error) {
+	provider := strings.ToLower(optional("EMBEDDING_PROVIDER", defaultEmbedding))
+	if provider != defaultEmbedding {
+		return EmbeddingConfig{}, fmt.Errorf("EMBEDDING_PROVIDER must be fake in the current stage")
+	}
+	dimension, err := parsePositiveInt("EMBEDDING_DIMENSION", defaultEmbeddingDim)
+	if err != nil {
+		return EmbeddingConfig{}, err
+	}
+	batchSize, err := parsePositiveInt("EMBEDDING_BATCH_SIZE", defaultEmbeddingBatch)
+	if err != nil {
+		return EmbeddingConfig{}, err
+	}
+	return EmbeddingConfig{Provider: provider, Dimension: dimension, BatchSize: batchSize}, nil
+}
+
+func loadVectorConfig() (VectorConfig, error) {
+	namespace := optional("VECTOR_NAMESPACE", defaultVectorNamespace)
+	if strings.TrimSpace(namespace) == "" {
+		return VectorConfig{}, fmt.Errorf("VECTOR_NAMESPACE must not be empty")
+	}
+	version := optional("VECTOR_INDEX_VERSION", defaultVectorVersion)
+	if strings.TrimSpace(version) == "" {
+		return VectorConfig{}, fmt.Errorf("VECTOR_INDEX_VERSION must not be empty")
+	}
+	exactSearch, err := strconv.ParseBool(optional("VECTOR_EXACT_SEARCH", strconv.FormatBool(defaultVectorExact)))
+	if err != nil {
+		return VectorConfig{}, fmt.Errorf("VECTOR_EXACT_SEARCH must be a boolean")
+	}
+	operationText := optional("VECTOR_OPERATION_TIMEOUT", defaultVectorOperation.String())
+	operationTimeout, err := time.ParseDuration(operationText)
+	if err != nil || operationTimeout <= 0 {
+		return VectorConfig{}, fmt.Errorf("VECTOR_OPERATION_TIMEOUT must be a positive duration")
+	}
+	return VectorConfig{
+		Namespace: namespace, IndexVersion: version, ExactSearch: exactSearch,
+		OperationTimeout: operationTimeout,
+	}, nil
+}
+
+func loadDocumentConfig() (DocumentConfig, error) {
+	maxBytes, err := parsePositiveInt("DOCUMENT_MAX_FILE_BYTES", defaultDocumentBytes)
+	if err != nil {
+		return DocumentConfig{}, err
+	}
+	chunkSize, err := parsePositiveInt("DOCUMENT_CHUNK_SIZE", defaultChunkSize)
+	if err != nil {
+		return DocumentConfig{}, err
+	}
+	overlap, err := parseNonNegativeInt("DOCUMENT_CHUNK_OVERLAP", defaultChunkOverlap)
+	if err != nil {
+		return DocumentConfig{}, err
+	}
+	if overlap >= chunkSize {
+		return DocumentConfig{}, fmt.Errorf("DOCUMENT_CHUNK_OVERLAP must be smaller than DOCUMENT_CHUNK_SIZE")
+	}
+	minChunkSize, err := parsePositiveInt("DOCUMENT_MIN_CHUNK_SIZE", defaultMinChunkSize)
+	if err != nil {
+		return DocumentConfig{}, err
+	}
+	if minChunkSize > chunkSize {
+		return DocumentConfig{}, fmt.Errorf("DOCUMENT_MIN_CHUNK_SIZE must not exceed DOCUMENT_CHUNK_SIZE")
+	}
+	chunkVersion := optional("DOCUMENT_CHUNK_VERSION", defaultChunkVersion)
+	if strings.TrimSpace(chunkVersion) == "" {
+		return DocumentConfig{}, fmt.Errorf("DOCUMENT_CHUNK_VERSION must not be empty")
+	}
+	root := optional("DOCUMENT_ROOT", defaultDocumentRoot)
+	if strings.TrimSpace(root) == "" {
+		return DocumentConfig{}, fmt.Errorf("DOCUMENT_ROOT must not be empty")
+	}
+	return DocumentConfig{
+		Root:         root,
+		MaxFileBytes: int64(maxBytes),
+		ChunkSize:    chunkSize,
+		ChunkOverlap: overlap,
+		MinChunkSize: minChunkSize,
+		ChunkVersion: chunkVersion,
 	}, nil
 }
 

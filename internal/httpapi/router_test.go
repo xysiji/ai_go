@@ -19,6 +19,9 @@ func TestHealthz(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
 	}
+	if response.Header().Get(requestIDHeader) == "" {
+		t.Fatal("health response is missing X-Request-ID")
+	}
 
 	var body map[string]string
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
@@ -29,6 +32,25 @@ func TestHealthz(t *testing.T) {
 	}
 	if body["service"] != "ai_go-test" {
 		t.Fatalf("service body = %q, want %q", body["service"], "ai_go-test")
+	}
+}
+
+func TestRequestIDPreservesValidValueAndReplacesUnsafeValue(t *testing.T) {
+	router := newTestRouter()
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set(requestIDHeader, "client-request_123")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if got := response.Header().Get(requestIDHeader); got != "client-request_123" {
+		t.Fatalf("valid request id = %q", got)
+	}
+
+	unsafeRequest := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	unsafeRequest.Header.Set(requestIDHeader, "bad\nvalue")
+	unsafeResponse := httptest.NewRecorder()
+	router.ServeHTTP(unsafeResponse, unsafeRequest)
+	if got := unsafeResponse.Header().Get(requestIDHeader); got == "" || got == "bad\nvalue" {
+		t.Fatalf("unsafe request id was not replaced: %q", got)
 	}
 }
 

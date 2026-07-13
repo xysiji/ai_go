@@ -1,5 +1,6 @@
 .env
 docs/
+uploads/
 bin/
 dist/
 coverage.out

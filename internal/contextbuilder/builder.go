@@ -29,6 +29,7 @@ type Result struct {
 
 type ContextBuilder interface {
 	Build(history []llm.Message, current llm.Message) (Result, error)
+	BuildReserved(history []llm.Message, current llm.Message, reservedTokens int) (Result, error)
 	Trim(history []llm.Message) (Result, error)
 }
 
@@ -48,19 +49,31 @@ func New(config Config, estimator Estimator) (*Builder, error) {
 }
 
 func (b *Builder) Build(history []llm.Message, current llm.Message) (Result, error) {
+	return b.BuildReserved(history, current, b.messageTokens(current))
+}
+
+// BuildReserved trims history using the actual cost of an alternate model
+// prompt while keeping the original current message in conversation memory.
+func (b *Builder) BuildReserved(
+	history []llm.Message,
+	current llm.Message,
+	reservedTokens int,
+) (Result, error) {
 	if current.Role != llm.RoleUser {
 		return Result{}, fmt.Errorf("current message must have role %q", llm.RoleUser)
 	}
 	currentCost := b.messageTokens(current)
-	if currentCost > b.config.MaxInputTokens {
+	if reservedTokens < currentCost {
+		reservedTokens = currentCost
+	}
+	if reservedTokens > b.config.MaxInputTokens {
 		return Result{}, ErrCurrentMessageTooLarge
 	}
-	result, err := b.trim(history, currentCost)
+	result, err := b.trim(history, reservedTokens)
 	if err != nil {
 		return Result{}, err
 	}
 	result.Messages = append(result.Messages, current)
-	result.EstimatedTokens += currentCost
 	return result, nil
 }
 

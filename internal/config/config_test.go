@@ -44,6 +44,25 @@ func TestLoad(t *testing.T) {
 		cfg.Context.MaxInputTokens != defaultContextTokens {
 		t.Fatalf("Context defaults = %+v", cfg.Context)
 	}
+	if cfg.Document.Root != defaultDocumentRoot ||
+		cfg.Document.MaxFileBytes != int64(defaultDocumentBytes) ||
+		cfg.Document.ChunkSize != defaultChunkSize ||
+		cfg.Document.ChunkOverlap != defaultChunkOverlap {
+		t.Fatalf("Document defaults = %+v", cfg.Document)
+	}
+	if cfg.Embedding.Provider != defaultEmbedding || cfg.Embedding.Dimension != defaultEmbeddingDim ||
+		cfg.Embedding.BatchSize != defaultEmbeddingBatch {
+		t.Fatalf("Embedding defaults = %+v", cfg.Embedding)
+	}
+	if cfg.Vector.Namespace != defaultVectorNamespace || cfg.Vector.IndexVersion != defaultVectorVersion ||
+		cfg.Vector.ExactSearch != defaultVectorExact || cfg.Vector.OperationTimeout != defaultVectorOperation {
+		t.Fatalf("Vector defaults = %+v", cfg.Vector)
+	}
+	if cfg.RAG.AnswerMode != defaultRAGAnswerMode || cfg.RAG.CandidateK != defaultRAGCandidateK ||
+		cfg.RAG.TopK != defaultRAGTopK || cfg.RAG.MinSimilarity != defaultRAGSimilarity ||
+		cfg.RAG.NeighborWindow != defaultRAGNeighbors || cfg.RAG.MaxSources != defaultRAGMaxSources {
+		t.Fatalf("RAG defaults = %+v", cfg.RAG)
+	}
 }
 
 func TestLoadUsesOptionalDefaults(t *testing.T) {
@@ -244,6 +263,127 @@ func TestLoadRedisConfig(t *testing.T) {
 	}
 	if cfg.Redis.PoolSize != 6 {
 		t.Fatalf("Redis pool size = %d", cfg.Redis.PoolSize)
+	}
+}
+
+func TestLoadDocumentConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("DOCUMENT_ROOT", "local-documents")
+	t.Setenv("DOCUMENT_MAX_FILE_BYTES", "2048")
+	t.Setenv("DOCUMENT_CHUNK_SIZE", "300")
+	t.Setenv("DOCUMENT_CHUNK_OVERLAP", "40")
+	t.Setenv("DOCUMENT_MIN_CHUNK_SIZE", "60")
+	t.Setenv("DOCUMENT_CHUNK_VERSION", "v-test")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Document.Root != "local-documents" ||
+		cfg.Document.MaxFileBytes != 2048 ||
+		cfg.Document.ChunkSize != 300 ||
+		cfg.Document.ChunkOverlap != 40 ||
+		cfg.Document.MinChunkSize != 60 ||
+		cfg.Document.ChunkVersion != "v-test" {
+		t.Fatalf("Document = %+v", cfg.Document)
+	}
+}
+
+func TestLoadEmbeddingAndVectorConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("EMBEDDING_PROVIDER", "fake")
+	t.Setenv("EMBEDDING_DIMENSION", "64")
+	t.Setenv("EMBEDDING_BATCH_SIZE", "8")
+	t.Setenv("VECTOR_NAMESPACE", "test:rag")
+	t.Setenv("VECTOR_INDEX_VERSION", "v-test")
+	t.Setenv("VECTOR_EXACT_SEARCH", "false")
+	t.Setenv("VECTOR_OPERATION_TIMEOUT", "4s")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Embedding.Dimension != 64 || cfg.Embedding.BatchSize != 8 ||
+		cfg.Vector.Namespace != "test:rag" || cfg.Vector.IndexVersion != "v-test" || cfg.Vector.ExactSearch ||
+		cfg.Vector.OperationTimeout != 4*time.Second {
+		t.Fatalf("embedding/vector config = %+v / %+v", cfg.Embedding, cfg.Vector)
+	}
+}
+
+func TestLoadRAGConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("RAG_ANSWER_MODE", "strict")
+	t.Setenv("RAG_CANDIDATE_K", "6")
+	t.Setenv("RAG_TOP_K", "3")
+	t.Setenv("RAG_MIN_SIMILARITY", "0.35")
+	t.Setenv("RAG_NEIGHBOR_WINDOW", "2")
+	t.Setenv("RAG_MAX_SOURCES", "7")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.RAG.AnswerMode != "strict" || cfg.RAG.CandidateK != 6 || cfg.RAG.TopK != 3 ||
+		cfg.RAG.MinSimilarity != 0.35 || cfg.RAG.NeighborWindow != 2 || cfg.RAG.MaxSources != 7 {
+		t.Fatalf("RAG config = %+v", cfg.RAG)
+	}
+}
+
+func TestLoadRejectsInvalidRAGConfig(t *testing.T) {
+	tests := []struct{ key, value string }{
+		{key: "RAG_ANSWER_MODE", value: "auto"},
+		{key: "RAG_CANDIDATE_K", value: "2"},
+		{key: "RAG_MIN_SIMILARITY", value: "2"},
+		{key: "RAG_NEIGHBOR_WINDOW", value: "-1"},
+		{key: "RAG_MAX_SOURCES", value: "2"},
+	}
+	for _, test := range tests {
+		t.Run(test.key, func(t *testing.T) {
+			setRequiredEnvironment(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() error = nil for %s=%s", test.key, test.value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidEmbeddingAndVectorConfig(t *testing.T) {
+	tests := []struct{ key, value string }{
+		{key: "EMBEDDING_PROVIDER", value: "unknown"},
+		{key: "EMBEDDING_DIMENSION", value: "0"},
+		{key: "EMBEDDING_BATCH_SIZE", value: "0"},
+		{key: "VECTOR_EXACT_SEARCH", value: "maybe"},
+		{key: "VECTOR_OPERATION_TIMEOUT", value: "0s"},
+	}
+	for _, test := range tests {
+		t.Run(test.key, func(t *testing.T) {
+			setRequiredEnvironment(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() error = nil for %s=%s", test.key, test.value)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidDocumentChunkConfig(t *testing.T) {
+	tests := []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "overlap equals size", key: "DOCUMENT_CHUNK_OVERLAP", value: "800"},
+		{name: "minimum exceeds size", key: "DOCUMENT_MIN_CHUNK_SIZE", value: "801"},
+		{name: "zero max bytes", key: "DOCUMENT_MAX_FILE_BYTES", value: "0"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setRequiredEnvironment(t)
+			t.Setenv(test.key, test.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load() error = nil for %s=%s", test.key, test.value)
+			}
+		})
 	}
 }
 

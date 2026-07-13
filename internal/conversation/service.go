@@ -12,6 +12,7 @@ import (
 
 	"ai_go/internal/contextbuilder"
 	"ai_go/internal/contextcache"
+	"ai_go/internal/grounding"
 	"ai_go/internal/llm"
 )
 
@@ -30,21 +31,31 @@ var (
 	ErrEmitterRequired        = errors.New("event emitter is required")
 	ErrNilStream              = errors.New("provider returned a nil stream")
 	ErrIncompleteStream       = errors.New("provider stream ended without completion")
+	ErrEmptyResponse          = errors.New("provider completed without response content")
 	ErrPreparedStreamUsed     = errors.New("prepared stream has already been used")
 	ErrContextBuilderRequired = errors.New("context builder is required")
 	ErrContextStoreRequired   = errors.New("context store is required")
 	ErrLoggerRequired         = errors.New("conversation logger is required")
 	ErrQuestionTooLarge       = errors.New("question exceeds the model input budget")
+	ErrRAGUnavailable         = errors.New("RAG service is unavailable")
 )
+
+type StreamOptions struct {
+	UseRAG bool
+}
 
 type StreamMetadata struct {
 	SessionID          uint64
 	UserMessageID      uint64
 	AssistantMessageID uint64
+	UseRAG             bool
+	Model              string
 }
 
 type PreparedStream interface {
 	Metadata() StreamMetadata
+	Sources() []grounding.Source
+	CitedSourceIDs() []string
 	Run(ctx context.Context, emit func(llm.StreamEvent) error) error
 	Abort(ctx context.Context) error
 }
@@ -56,6 +67,7 @@ type Service struct {
 	contextBuilder contextbuilder.ContextBuilder
 	contextStore   contextcache.Store
 	logger         *slog.Logger
+	grounder       grounding.Grounder
 	locks          *sessionLocks
 }
 
@@ -66,6 +78,7 @@ func NewService(
 	builder contextbuilder.ContextBuilder,
 	store contextcache.Store,
 	logger *slog.Logger,
+	grounders ...grounding.Grounder,
 ) (*Service, error) {
 	if repository == nil {
 		return nil, ErrRepositoryRequired
@@ -85,6 +98,13 @@ func NewService(
 	if logger == nil {
 		return nil, ErrLoggerRequired
 	}
+	if len(grounders) > 1 || (len(grounders) == 1 && grounders[0] == nil) {
+		return nil, ErrRAGUnavailable
+	}
+	var grounder grounding.Grounder
+	if len(grounders) == 1 {
+		grounder = grounders[0]
+	}
 	return &Service{
 		repository:     repository,
 		provider:       provider,
@@ -92,6 +112,7 @@ func NewService(
 		contextBuilder: builder,
 		contextStore:   store,
 		logger:         logger,
+		grounder:       grounder,
 		locks:          newSessionLocks(),
 	}, nil
 }
@@ -135,6 +156,15 @@ func (s *Service) PrepareStream(
 	sessionID uint64,
 	question string,
 ) (PreparedStream, error) {
+	return s.PrepareStreamWithOptions(ctx, sessionID, question, StreamOptions{})
+}
+
+func (s *Service) PrepareStreamWithOptions(
+	ctx context.Context,
+	sessionID uint64,
+	question string,
+	options StreamOptions,
+) (PreparedStream, error) {
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return nil, ErrQuestionRequired
@@ -159,10 +189,41 @@ func (s *Service) PrepareStream(
 	if err != nil {
 		return nil, err
 	}
-	contextResult, err := s.contextBuilder.Build(
-		historyMessages,
-		llm.Message{Role: llm.RoleUser, Content: question},
-	)
+	currentMessage := llm.Message{Role: llm.RoleUser, Content: question}
+	var groundingResult grounding.Result
+	var contextResult contextbuilder.Result
+	if options.UseRAG {
+		if s.grounder == nil {
+			return nil, ErrRAGUnavailable
+		}
+		retrievalStarted := time.Now()
+		groundingResult, err = s.grounder.Ground(ctx, question)
+		retrievalDuration := time.Since(retrievalStarted)
+		if errors.Is(err, grounding.ErrInputTooLarge) {
+			return nil, ErrQuestionTooLarge
+		}
+		if err != nil {
+			s.logger.WarnContext(ctx, "rag_retrieval_failed",
+				"session_id", sessionID,
+				"duration_ms", retrievalDuration.Milliseconds(),
+				"error_layer", ErrorLayerRAG,
+				"error", err,
+			)
+			return nil, fmt.Errorf("%w: %v", ErrRAGUnavailable, err)
+		}
+		s.logger.InfoContext(ctx, "rag_retrieval_completed",
+			"session_id", sessionID,
+			"duration_ms", retrievalDuration.Milliseconds(),
+			"sources", len(groundingResult.Sources),
+		)
+		contextResult, err = s.contextBuilder.BuildReserved(
+			historyMessages,
+			currentMessage,
+			groundingResult.ReservedTokens,
+		)
+	} else {
+		contextResult, err = s.contextBuilder.Build(historyMessages, currentMessage)
+	}
 	if errors.Is(err, contextbuilder.ErrCurrentMessageTooLarge) {
 		return nil, ErrQuestionTooLarge
 	}
@@ -173,6 +234,13 @@ func (s *Service) PrepareStream(
 		[]llm.Message(nil),
 		contextResult.Messages[:len(contextResult.Messages)-1]...,
 	)
+	providerMessages := append([]llm.Message(nil), contextResult.Messages...)
+	if options.UseRAG {
+		providerMessages = make([]llm.Message, 0, len(boundedHistory)+2)
+		providerMessages = append(providerMessages, groundingResult.SystemMessage)
+		providerMessages = append(providerMessages, boundedHistory...)
+		providerMessages = append(providerMessages, groundingResult.UserMessage)
+	}
 	s.saveContextBestEffort(ctx, sessionID, contextcache.Snapshot{
 		Version:  session.ContextVersion,
 		Messages: boundedHistory,
@@ -190,18 +258,22 @@ func (s *Service) PrepareStream(
 
 	prepared = true
 	return &generation{
-		repository:     s.repository,
-		provider:       s.provider,
-		messages:       contextResult.Messages,
-		failureContext: boundedHistory,
-		contextBuilder: s.contextBuilder,
-		contextStore:   s.contextStore,
-		contextVersion: contextVersion,
-		logger:         s.logger,
+		repository:       s.repository,
+		provider:         s.provider,
+		providerMessages: providerMessages,
+		memoryMessages:   append([]llm.Message(nil), contextResult.Messages...),
+		failureContext:   boundedHistory,
+		sources:          append([]grounding.Source(nil), groundingResult.Sources...),
+		contextBuilder:   s.contextBuilder,
+		contextStore:     s.contextStore,
+		contextVersion:   contextVersion,
+		logger:           s.logger,
 		metadata: StreamMetadata{
 			SessionID:          sessionID,
 			UserMessageID:      userMessage.ID,
 			AssistantMessageID: assistantMessage.ID,
+			UseRAG:             options.UseRAG,
+			Model:              s.model,
 		},
 		release: release,
 	}, nil
@@ -210,7 +282,11 @@ func (s *Service) PrepareStream(
 func (s *Service) loadContext(ctx context.Context, session Session) ([]llm.Message, error) {
 	snapshot, found, err := s.contextStore.Load(ctx, session.ID)
 	if err != nil {
-		s.logger.WarnContext(ctx, "context_cache_load_failed", "session_id", session.ID, "error", err)
+		s.logger.WarnContext(ctx, "context_cache_load_failed",
+			"session_id", session.ID,
+			"error_layer", "redis",
+			"error", err,
+		)
 	} else if found && snapshot.Version == session.ContextVersion {
 		return append([]llm.Message(nil), snapshot.Messages...), nil
 	}
@@ -232,7 +308,11 @@ func (s *Service) saveContextBestEffort(
 	snapshot contextcache.Snapshot,
 ) {
 	if err := s.contextStore.Save(ctx, sessionID, snapshot); err != nil {
-		s.logger.WarnContext(ctx, "context_cache_save_failed", "session_id", sessionID, "error", err)
+		s.logger.WarnContext(ctx, "context_cache_save_failed",
+			"session_id", sessionID,
+			"error_layer", "redis",
+			"error", err,
+		)
 	}
 }
 
@@ -268,16 +348,19 @@ func completedHistoryMessages(history []Message) ([]llm.Message, error) {
 }
 
 type generation struct {
-	repository     Repository
-	provider       llm.Provider
-	messages       []llm.Message
-	failureContext []llm.Message
-	contextStore   contextcache.Store
-	contextBuilder contextbuilder.ContextBuilder
-	contextVersion uint64
-	logger         *slog.Logger
-	metadata       StreamMetadata
-	release        func()
+	repository       Repository
+	provider         llm.Provider
+	providerMessages []llm.Message
+	memoryMessages   []llm.Message
+	failureContext   []llm.Message
+	sources          []grounding.Source
+	citedSourceIDs   []string
+	contextStore     contextcache.Store
+	contextBuilder   contextbuilder.ContextBuilder
+	contextVersion   uint64
+	logger           *slog.Logger
+	metadata         StreamMetadata
+	release          func()
 
 	stateMu sync.Mutex
 	state   generationState
@@ -295,6 +378,20 @@ func (g *generation) Metadata() StreamMetadata {
 	return g.metadata
 }
 
+func (g *generation) Sources() []grounding.Source {
+	result := make([]grounding.Source, len(g.sources))
+	copy(result, g.sources)
+	return result
+}
+
+func (g *generation) CitedSourceIDs() []string {
+	g.stateMu.Lock()
+	defer g.stateMu.Unlock()
+	result := make([]string, len(g.citedSourceIDs))
+	copy(result, g.citedSourceIDs)
+	return result
+}
+
 func (g *generation) Run(ctx context.Context, emit func(llm.StreamEvent) error) error {
 	if !g.begin() {
 		return ErrPreparedStreamUsed
@@ -302,14 +399,14 @@ func (g *generation) Run(ctx context.Context, emit func(llm.StreamEvent) error) 
 	defer g.finish()
 
 	if emit == nil {
-		return g.fail(ctx, ErrEmitterRequired, "")
+		return g.fail(ctx, withLayer(ErrorLayerTransport, ErrEmitterRequired), "")
 	}
-	stream, err := g.provider.Stream(ctx, llm.ChatRequest{Messages: g.messages})
+	stream, err := g.provider.Stream(ctx, llm.ChatRequest{Messages: g.providerMessages})
 	if err != nil {
-		return g.fail(ctx, fmt.Errorf("start provider stream: %w", err), "")
+		return g.fail(ctx, withLayer(ErrorLayerModel, fmt.Errorf("start provider stream: %w", err)), "")
 	}
 	if stream == nil {
-		return g.fail(ctx, ErrNilStream, "")
+		return g.fail(ctx, withLayer(ErrorLayerModel, ErrNilStream), "")
 	}
 
 	var content strings.Builder
@@ -319,51 +416,61 @@ func (g *generation) Run(ctx context.Context, emit func(llm.StreamEvent) error) 
 	for stream.Next() {
 		event := stream.Event()
 		if completed {
-			consumeErr = fmt.Errorf("provider emitted %q after completion", event.Type)
+			consumeErr = withLayer(ErrorLayerModel, fmt.Errorf("provider emitted %q after completion", event.Type))
 			break
 		}
 		switch event.Type {
 		case llm.EventTextDelta:
 			content.WriteString(event.TextDelta)
 			if err := emit(event); err != nil {
-				consumeErr = fmt.Errorf("emit stream event: %w", err)
+				consumeErr = withLayer(ErrorLayerTransport, fmt.Errorf("emit stream event: %w", err))
 			}
 		case llm.EventCompleted:
 			completed = true
 			completion = event
 		default:
-			consumeErr = fmt.Errorf("unsupported provider event type %q", event.Type)
+			consumeErr = withLayer(ErrorLayerModel, fmt.Errorf("unsupported provider event type %q", event.Type))
 		}
 		if consumeErr != nil {
 			break
 		}
 	}
 	if consumeErr == nil && stream.Err() != nil {
-		consumeErr = fmt.Errorf("read provider stream: %w", stream.Err())
+		consumeErr = withLayer(ErrorLayerModel, fmt.Errorf("read provider stream: %w", stream.Err()))
 	}
 	if closeErr := stream.Close(); consumeErr == nil && closeErr != nil {
-		consumeErr = fmt.Errorf("close provider stream: %w", closeErr)
+		consumeErr = withLayer(ErrorLayerModel, fmt.Errorf("close provider stream: %w", closeErr))
 	}
 	if consumeErr != nil {
 		return g.fail(ctx, consumeErr, content.String())
 	}
 	if !completed {
-		return g.fail(ctx, ErrIncompleteStream, content.String())
+		return g.fail(ctx, withLayer(ErrorLayerModel, ErrIncompleteStream), content.String())
+	}
+	if strings.TrimSpace(content.String()) == "" {
+		return g.fail(ctx, withLayer(ErrorLayerModel, ErrEmptyResponse), "")
 	}
 
 	if err := g.finalize(ctx, content.String(), MessageStatusCompleted); err != nil {
-		return fmt.Errorf("persist completed assistant message: %w", err)
+		return withLayer(ErrorLayerPersistence, fmt.Errorf("persist completed assistant message: %w", err))
 	}
-	successContext := append([]llm.Message(nil), g.messages...)
+	g.setCitedSourceIDs(grounding.ValidCitedSourceIDs(content.String(), g.sources))
+	successContext := append([]llm.Message(nil), g.memoryMessages...)
 	successContext = append(successContext, llm.Message{
 		Role:    llm.RoleAssistant,
 		Content: content.String(),
 	})
 	g.saveContextBestEffort(ctx, successContext)
 	if err := emit(completion); err != nil {
-		return fmt.Errorf("emit completion event: %w", err)
+		return withLayer(ErrorLayerTransport, fmt.Errorf("emit completion event: %w", err))
 	}
 	return nil
+}
+
+func (g *generation) setCitedSourceIDs(values []string) {
+	g.stateMu.Lock()
+	g.citedSourceIDs = append([]string(nil), values...)
+	g.stateMu.Unlock()
 }
 
 func (g *generation) Abort(ctx context.Context) error {
@@ -372,7 +479,7 @@ func (g *generation) Abort(ctx context.Context) error {
 	}
 	defer g.finish()
 	if err := g.finalize(ctx, "", MessageStatusCancelled); err != nil {
-		return fmt.Errorf("persist cancelled assistant message: %w", err)
+		return withLayer(ErrorLayerPersistence, fmt.Errorf("persist cancelled assistant message: %w", err))
 	}
 	g.saveContextBestEffort(ctx, g.failureContext)
 	return nil
@@ -384,7 +491,7 @@ func (g *generation) fail(ctx context.Context, cause error, content string) erro
 		status = MessageStatusCancelled
 	}
 	if err := g.finalize(ctx, content, status); err != nil {
-		return errors.Join(cause, fmt.Errorf("persist %s assistant message: %w", status, err))
+		return errors.Join(cause, withLayer(ErrorLayerPersistence, fmt.Errorf("persist %s assistant message: %w", status, err)))
 	}
 	g.saveContextBestEffort(ctx, g.failureContext)
 	return cause
@@ -417,6 +524,7 @@ func (g *generation) saveContextBestEffort(ctx context.Context, messages []llm.M
 			cacheCtx,
 			"context_cache_save_failed",
 			"session_id", g.metadata.SessionID,
+			"error_layer", "redis",
 			"error", err,
 		)
 	}

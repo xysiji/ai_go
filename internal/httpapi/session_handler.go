@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"ai_go/internal/conversation"
+	"ai_go/internal/grounding"
 	"ai_go/internal/llm"
 
 	"github.com/gin-gonic/gin"
@@ -26,7 +27,12 @@ type SessionService interface {
 	CreateSession(ctx context.Context, title string) (conversation.Session, error)
 	ListSessions(ctx context.Context) ([]conversation.Session, error)
 	ListMessages(ctx context.Context, sessionID uint64) ([]conversation.Message, error)
-	PrepareStream(ctx context.Context, sessionID uint64, question string) (conversation.PreparedStream, error)
+	PrepareStreamWithOptions(
+		ctx context.Context,
+		sessionID uint64,
+		question string,
+		options conversation.StreamOptions,
+	) (conversation.PreparedStream, error)
 }
 
 type SessionHandler struct {
@@ -69,6 +75,7 @@ type createSessionRequest struct {
 
 type streamSessionRequest struct {
 	Question string `json:"question"`
+	UseRAG   bool   `json:"use_rag"`
 }
 
 type sessionData struct {
@@ -99,14 +106,21 @@ type sessionMessagesData struct {
 
 type sessionStreamMetaData struct {
 	Provider           string `json:"provider"`
+	Model              string `json:"model"`
 	SessionID          uint64 `json:"session_id"`
 	UserMessageID      uint64 `json:"user_message_id"`
 	AssistantMessageID uint64 `json:"assistant_message_id"`
+	UseRAG             bool   `json:"use_rag"`
 }
 
 type sessionStreamDoneData struct {
-	FinishReason string `json:"finish_reason"`
-	MessageID    uint64 `json:"message_id"`
+	FinishReason   string   `json:"finish_reason"`
+	MessageID      uint64   `json:"message_id"`
+	CitedSourceIDs []string `json:"cited_source_ids"`
+}
+
+type sessionSourcesData struct {
+	RetrievedSources []grounding.Source `json:"retrieved_sources"`
 }
 
 type streamDeltaData struct {
@@ -163,6 +177,8 @@ func (h *SessionHandler) ListMessages(c *gin.Context) {
 }
 
 func (h *SessionHandler) Stream(c *gin.Context) {
+	startedAt := time.Now()
+	logger := requestLoggerFromGin(c, h.logger)
 	sessionID, ok := parseSessionID(c)
 	if !ok {
 		return
@@ -175,68 +191,145 @@ func (h *SessionHandler) Stream(c *gin.Context) {
 
 	encoder, err := NewSSEEncoder(c.Writer)
 	if err != nil {
-		h.logger.ErrorContext(c.Request.Context(), "create_sse_encoder_failed", "error", err)
+		logger.ErrorContext(c.Request.Context(), "create_sse_encoder_failed",
+			"error_layer", conversation.ErrorLayerTransport,
+			"error", err,
+		)
 		writeError(c, http.StatusInternalServerError, "STREAM_UNSUPPORTED", "streaming is not supported")
 		return
 	}
-	prepared, err := h.service.PrepareStream(c.Request.Context(), sessionID, request.Question)
+	prepared, err := h.service.PrepareStreamWithOptions(
+		c.Request.Context(),
+		sessionID,
+		request.Question,
+		conversation.StreamOptions{UseRAG: request.UseRAG},
+	)
 	if err != nil {
 		h.writeServiceError(c, err, "prepare_session_stream_failed")
 		return
 	}
 	metadata := prepared.Metadata()
+	logger.InfoContext(c.Request.Context(), "session_stream_prepared",
+		"session_id", sessionID,
+		"provider", h.providerName,
+		"model", metadata.Model,
+		"use_rag", metadata.UseRAG,
+		"duration_ms", time.Since(startedAt).Milliseconds(),
+	)
 	encoder.Start()
 	if err := encoder.Send("meta", sessionStreamMetaData{
 		Provider:           h.providerName,
+		Model:              metadata.Model,
 		SessionID:          metadata.SessionID,
 		UserMessageID:      metadata.UserMessageID,
 		AssistantMessageID: metadata.AssistantMessageID,
+		UseRAG:             metadata.UseRAG,
 	}); err != nil {
-		h.logger.WarnContext(c.Request.Context(), "send_sse_meta_failed", "error", err)
-		h.abortPrepared(prepared)
+		logger.WarnContext(c.Request.Context(), "send_sse_meta_failed",
+			"session_id", sessionID,
+			"error_layer", conversation.ErrorLayerTransport,
+			"error", err,
+		)
+		h.abortPrepared(prepared, logger)
 		return
 	}
+	if metadata.UseRAG {
+		sources := prepared.Sources()
+		if sources == nil {
+			sources = []grounding.Source{}
+		}
+		if err := encoder.Send("sources", sessionSourcesData{
+			RetrievedSources: sources,
+		}); err != nil {
+			logger.WarnContext(c.Request.Context(), "send_sse_sources_failed",
+				"session_id", sessionID,
+				"error_layer", conversation.ErrorLayerTransport,
+				"error", err,
+			)
+			h.abortPrepared(prepared, logger)
+			return
+		}
+	}
 
+	firstDeltaLogged := false
 	err = prepared.Run(c.Request.Context(), func(event llm.StreamEvent) error {
 		switch event.Type {
 		case llm.EventTextDelta:
+			if !firstDeltaLogged {
+				firstDeltaLogged = true
+				logger.InfoContext(c.Request.Context(), "model_stream_first_delta",
+					"session_id", sessionID,
+					"provider", h.providerName,
+					"model", metadata.Model,
+					"first_delta_ms", time.Since(startedAt).Milliseconds(),
+				)
+			}
 			return encoder.Send("delta", streamDeltaData{Content: event.TextDelta})
 		case llm.EventCompleted:
+			citedSourceIDs := prepared.CitedSourceIDs()
+			if citedSourceIDs == nil {
+				citedSourceIDs = []string{}
+			}
 			return encoder.Send("done", sessionStreamDoneData{
-				FinishReason: event.FinishReason,
-				MessageID:    metadata.AssistantMessageID,
+				FinishReason:   event.FinishReason,
+				MessageID:      metadata.AssistantMessageID,
+				CitedSourceIDs: citedSourceIDs,
 			})
 		default:
 			return fmt.Errorf("unsupported stream event %q", event.Type)
 		}
 	})
 	if err == nil {
+		logger.InfoContext(c.Request.Context(), "session_stream_completed",
+			"session_id", sessionID,
+			"provider", h.providerName,
+			"model", metadata.Model,
+			"use_rag", metadata.UseRAG,
+			"duration_ms", time.Since(startedAt).Milliseconds(),
+		)
 		return
 	}
 	if c.Request.Context().Err() != nil || errors.Is(err, context.Canceled) {
-		h.logger.InfoContext(c.Request.Context(), "session_stream_cancelled", "session_id", sessionID)
+		logger.InfoContext(c.Request.Context(), "session_stream_cancelled",
+			"session_id", sessionID,
+			"provider", h.providerName,
+			"model", metadata.Model,
+			"duration_ms", time.Since(startedAt).Milliseconds(),
+		)
 		return
 	}
 
-	h.logger.ErrorContext(
+	logger.ErrorContext(
 		c.Request.Context(),
 		"session_stream_failed",
 		"session_id", sessionID,
+		"provider", h.providerName,
+		"model", metadata.Model,
+		"error_layer", conversation.ErrorLayerOf(err),
+		"duration_ms", time.Since(startedAt).Milliseconds(),
 		"error", err,
 	)
 	if sendErr := encoder.Send("error", streamErrorData{
 		Code:    "STREAM_ERROR",
 		Message: "stream interrupted",
 	}); sendErr != nil {
-		h.logger.WarnContext(c.Request.Context(), "send_sse_error_failed", "error", sendErr)
+		logger.WarnContext(c.Request.Context(), "send_sse_error_failed",
+			"session_id", sessionID,
+			"error_layer", conversation.ErrorLayerTransport,
+			"error", sendErr,
+		)
 	}
 }
 
-func (h *SessionHandler) abortPrepared(prepared conversation.PreparedStream) {
+func (h *SessionHandler) abortPrepared(prepared conversation.PreparedStream, logger *slog.Logger) {
 	abortCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := prepared.Abort(abortCtx); err != nil {
-		h.logger.Error("abort_prepared_stream_failed", "error", err)
+		logger.Error("abort_prepared_stream_failed",
+			"session_id", prepared.Metadata().SessionID,
+			"error_layer", conversation.ErrorLayerOf(err),
+			"error", err,
+		)
 	}
 }
 
@@ -246,12 +339,17 @@ func (h *SessionHandler) writeServiceError(c *gin.Context, err error, logMessage
 		writeError(c, http.StatusNotFound, "SESSION_NOT_FOUND", "session was not found")
 	case errors.Is(err, conversation.ErrSessionBusy):
 		writeError(c, http.StatusConflict, "SESSION_BUSY", "session is already generating a response")
+	case errors.Is(err, conversation.ErrRAGUnavailable):
+		writeError(c, http.StatusServiceUnavailable, "RAG_UNAVAILABLE", "knowledge retrieval is temporarily unavailable")
 	case errors.Is(err, conversation.ErrQuestionRequired),
 		errors.Is(err, conversation.ErrQuestionTooLarge),
 		errors.Is(err, conversation.ErrTitleTooLong):
 		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	default:
-		h.logger.ErrorContext(c.Request.Context(), logMessage, "error", err)
+		requestLoggerFromGin(c, h.logger).ErrorContext(c.Request.Context(), logMessage,
+			"error_layer", conversation.ErrorLayerOf(err),
+			"error", err,
+		)
 		writeError(c, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 	}
 }

@@ -17,7 +17,7 @@ func NewRouter(cfg RouterConfig) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
 	router.HandleMethodNotAllowed = true
-	router.Use(requestLogger(cfg.Logger), recovery(cfg.Logger))
+	router.Use(requestID(), requestLogger(cfg.Logger), recovery(cfg.Logger))
 
 	router.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{

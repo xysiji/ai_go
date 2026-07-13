@@ -76,6 +76,28 @@ func TestBuilderRejectsOversizedCurrentMessage(t *testing.T) {
 	}
 }
 
+func TestBuildReservedUsesRAGCostButKeepsOriginalQuestion(t *testing.T) {
+	builder := newTestBuilder(t, Config{MaxHistoryMessages: 10, MaxInputTokens: 20, MessageOverhead: 0})
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: "old-user"},
+		{Role: llm.RoleAssistant, Content: "old-assistant"},
+	}
+	result, err := builder.BuildReserved(
+		history,
+		llm.Message{Role: llm.RoleUser, Content: "original"},
+		18,
+	)
+	if err != nil {
+		t.Fatalf("BuildReserved() error = %v", err)
+	}
+	if len(result.Messages) != 1 || result.Messages[0].Content != "original" {
+		t.Fatalf("BuildReserved() messages = %+v", result.Messages)
+	}
+	if result.EstimatedTokens != 18 {
+		t.Fatalf("EstimatedTokens = %d, want 18", result.EstimatedTokens)
+	}
+}
+
 func TestBuilderRejectsUnsupportedRoles(t *testing.T) {
 	builder := newTestBuilder(t, Config{MaxHistoryMessages: 10, MaxInputTokens: 100, MessageOverhead: 1})
 	_, err := builder.Build(

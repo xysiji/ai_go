@@ -2,7 +2,7 @@
 
 一个用于学习和实践 Go 大模型应用后端核心链路的项目。
 
-当前版本已经完成阶段 7 的主链路收尾：后端通过统一 Provider 接口接入 FakeProvider 或 DeepSeek，使用 SSE 增量返回回答；MySQL 保存完整聊天历史与文档元数据，Redis 分别保存有界会话上下文和文档向量；用户通过 `use_rag` 明确选择普通对话或知识库检索增强回答。项目同时提供故障分层日志、固定 RAG 评测、Docker 集成测试和无模型费用的自动演示脚本。
+当前版本已经完成大模型应用后端主链路，并在阶段 7 基线上接入真实语义 Embedding：后端通过统一 Provider 接口接入 FakeProvider 或 DeepSeek，使用 SSE 增量返回回答；MySQL 保存完整聊天历史与文档元数据，Redis 分别保存有界会话上下文和文档向量；Ollama 在本机运行 `qwen3-embedding:0.6b`，为 RAG 提供 1024 维语义向量。用户通过 `use_rag` 明确选择普通对话或知识库检索增强回答。
 
 ## 技术栈
 
@@ -12,6 +12,7 @@
 - Docker Compose；
 - SSE；
 - DeepSeek OpenAI-compatible API；
+- Ollama + qwen3-embedding:0.6b；
 - 自研 Provider、上下文裁剪、文档 Chunking、Embedder、Retriever 和 RAG Prompt Builder。
 
 ## 当前已实现
@@ -36,7 +37,8 @@
 - CRLF/BOM/控制字符与连续空行规范化；
 - Markdown 标题层级、段落、句子和代码块边界识别；
 - rune 安全硬切、Overlap、短尾处理和稳定 Chunk ID；
-- 统一 Embedder 接口与 128 维确定性 FakeEmbedder，不产生 API 费用；
+- 统一 Embedder Factory，可配置 128 维确定性 FakeEmbedder 或 OllamaEmbedder；
+- Ollama 原生 `/api/embed` 批量调用、超时取消、响应数量/维度校验和 1024 维真实语义向量；
 - Redis 8 原生 Vector Set、HNSW、余弦相似度和 FP32 无量化存储；
 - 向量索引配置指纹与 Manifest，隔离不同模型、维度和 Chunk 版本；
 - 文档 `processing/ready/failed` 状态、批量向量化和失败清理；
@@ -87,7 +89,9 @@ Document Upload API
   → UTF-8 与结构规范化
   → Semantic Chunker
   → Document + []Chunk
-  → FakeEmbedder（可替换接口）
+  → Embedder Factory
+      ├─ FakeEmbedder（零成本确定性测试）
+      └─ OllamaEmbedder（本地真实语义向量）
   → Redis 8 Vector Set
   → MySQL document=ready
 ```
@@ -130,6 +134,7 @@ $env:DOCUMENT_CHUNK_VERSION = "v1"
 $env:EMBEDDING_PROVIDER = "fake"
 $env:EMBEDDING_DIMENSION = "128"
 $env:EMBEDDING_BATCH_SIZE = "32"
+$env:EMBEDDING_TIMEOUT = "30s"
 $env:VECTOR_NAMESPACE = "rag"
 $env:VECTOR_INDEX_VERSION = "v1"
 $env:VECTOR_OPERATION_TIMEOUT = "10s"
@@ -145,6 +150,29 @@ go run .\cmd\api
 ```
 
 应用启动时会检查 MySQL、自动创建当前版本所需表，并修复上次异常退出遗留的 pending 消息。Redis 不可用时服务仍可启动并从 MySQL 读取历史。默认使用 FakeProvider，不会产生模型 API 费用。
+
+### 使用 D 盘 Ollama 语义向量
+
+当前开发机采用 `D:\Ollama` 作为程序目录、`D:\ollama_models` 作为模型目录。首次安装可参考 [Ollama Windows 文档](https://docs.ollama.com/windows)；本项目选用的模型是 [qwen3-embedding:0.6b](https://ollama.com/library/qwen3-embedding:0.6b)，大小约 639 MB，默认输出 1024 维向量。启动并检查本地服务：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-ollama.ps1
+```
+
+切换到真实语义 Embedding：
+
+```powershell
+$env:EMBEDDING_PROVIDER = "ollama"
+$env:EMBEDDING_BASE_URL = "http://127.0.0.1:11434"
+$env:EMBEDDING_MODEL = "qwen3-embedding:0.6b"
+$env:EMBEDDING_DIMENSION = "1024"
+$env:EMBEDDING_BATCH_SIZE = "32"
+$env:EMBEDDING_TIMEOUT = "30s"
+$env:RAG_MIN_SIMILARITY = "0.50"
+go run .\cmd\api
+```
+
+Ollama 只在本机执行向量推理，不会消耗 DeepSeek 额度。切换 Embedding 模型或维度后，索引指纹会自动隔离新旧向量，但已有文档不会在服务启动时自动重建；需要重新上传文档，使其以当前配置重新向量化。日常单元测试仍使用 FakeEmbedder。
 
 当前 Token 数量使用确定性的估算器：CJK 字符按一个 Token 估算，其他 UTF-8 内容按约四字节一个 Token 估算。它用于控制输入上限，不冒充模型的精确 tokenizer。
 
@@ -177,9 +205,9 @@ error_layer（model/mysql/redis/rag/sse/application）
 
 ## 文档向量入库
 
-`POST /api/v1/documents` 是当前统一入库入口。文件按内容哈希保存到 `DOCUMENT_ROOT`，然后经过 `document.Processor`、FakeEmbedder 和 Redis Vector Set；MySQL 记录文档元数据与状态。重复上传完全相同且配置兼容的文档时直接返回已有 `ready` 记录。入库失败会清理不完整向量并将文档标为 `failed`。
+`POST /api/v1/documents` 是当前统一入库入口。文件按内容哈希保存到 `DOCUMENT_ROOT`，然后经过 `document.Processor`、当前配置的 Embedder 和 Redis Vector Set；MySQL 记录文档元数据与状态。重复上传完全相同且配置兼容的文档时直接返回已有 `ready` 记录；Embedding 模型或维度变化时则重新向量化。入库失败会清理不完整向量并将文档标为 `failed`。
 
-FakeEmbedder 只用于无成本打通和测试链路，它是确定性的词法哈希向量，不等价于真实语义 Embedding。当前固定评测能够召回两类已知问题并拒绝无答案问题，但仍会召回少量噪声 Chunk；后续应根据评测基线选择真实语义 Embedding，而不是把聊天模型接口当成 Embedding 使用。
+FakeEmbedder 只用于无成本打通和测试链路，它是确定性的词法哈希向量，不等价于真实语义 Embedding。OllamaEmbedder 通过独立的 Embedding 模型处理文档和问题，不把聊天接口冒充向量接口。固定评测中，真实模型对 RabbitMQ 问题的目标 Chunk 相似度约为 0.80，对 Redis 恢复问题约为 0.63；“作者喜欢喝什么咖啡”在 0.50 阈值下不返回来源。这个结果是当前测试文档上的基线，不代表对任意知识库都适用。
 
 当前边界：
 
@@ -297,6 +325,17 @@ go build ./...
 go test -count=1 -run TestFakeEmbeddingRetrievalBaseline -v ./evals
 ```
 
+本地 Ollama 接口与真实语义检索评测：
+
+```powershell
+$env:OLLAMA_INTEGRATION_TEST = "1"
+$env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+$env:OLLAMA_EMBEDDING_MODEL = "qwen3-embedding:0.6b"
+$env:OLLAMA_EMBEDDING_DIMENSION = "1024"
+go test -count=1 -run TestOllamaEmbedderAgainstLocalServer -v ./internal/embedding
+go test -count=1 -run TestOllamaEmbeddingRetrievalBaseline -v ./evals
+```
+
 Docker MySQL 集成测试：
 
 ```powershell
@@ -324,6 +363,14 @@ go test -count=1 -run TestDocumentIngestionAndRetrievalAgainstDocker -v ./intern
 
 组合测试使用 FakeEmbedder，不会访问 DeepSeek。它真实验证标准文档上传、本地存储、MySQL 元数据、Redis 向量、RabbitMQ 问题召回、重复上传幂等和删除清理。
 
+将同一组合测试切换为 Ollama 真实向量：
+
+```powershell
+$env:E2E_INTEGRATION_TEST = "1"
+$env:E2E_EMBEDDING_PROVIDER = "ollama"
+go test -count=1 -run TestDocumentIngestionAndRetrievalAgainstDocker -v ./internal/knowledge
+```
+
 ## 自动演示
 
 确保本机 Docker Desktop 已启动后执行：
@@ -344,13 +391,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1 -UseExist
 
 ## 设计取舍与已知限制
 
-- FakeEmbedder 是词法基线，不具备生产语义检索质量；接入真实 Embedding 后必须以新的模型、维度和索引版本重建向量；
+- FakeEmbedder 是测试用词法基线，部署 RAG 时应使用 OllamaEmbedder；不同模型、维度和 Chunk 版本使用隔离的索引指纹；
 - FakeProvider 只验证流式协议和状态机，不代表回答质量；
 - `[KB-n]` 合法性校验只能阻止不存在的来源 ID，不能证明资料语义上支持对应结论；
 - 同一 Session 的并发限制当前是进程内锁，多副本部署需要重新设计分布式互斥；
 - `/healthz` 只表示进程存活，尚未拆分独立 `/readyz`；
 - 第一版没有登录、用户隔离、前端、DOCX/PDF/OCR 和网络搜索；
-- Ollama 作为最后的可选模型运行方式，尚未接入。
+- Ollama 当前只承担 Embedding 推理；聊天生成仍使用 FakeProvider 或 DeepSeek，尚未实现 OllamaChatProvider。
 
 ## Docker 数据
 
@@ -368,7 +415,6 @@ docker compose down -v
 
 ## 后续计划
 
-- 根据固定评测结果接入一个真实语义 Embedding Provider 并重建索引；
 - 评估 Top-K、阈值、Chunk 参数和引用支持性，不默认加入查询改写或重排；
 - 主链路完成后按 Extractor 接口增加 DOCX，再评估文本型 PDF；
-- 主体完成后增加 Ollama 本地模型配置。
+- 根据需要增加 OllamaChatProvider，使聊天生成也可以完全本地运行。

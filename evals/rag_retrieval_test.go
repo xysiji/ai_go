@@ -7,7 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"ai_go/internal/document"
 	"ai_go/internal/embedding"
@@ -16,6 +19,42 @@ import (
 )
 
 func TestFakeEmbeddingRetrievalBaseline(t *testing.T) {
+	evaluations := loadEvaluations(t)
+	processed := processEvaluationFixture(t, evaluations.Fixture)
+	embedder, err := embedding.NewFake(embedding.DefaultFakeDimension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runRetrievalBaseline(t, context.Background(), evaluations, processed, embedder, 0.20)
+}
+
+func TestOllamaEmbeddingRetrievalBaseline(t *testing.T) {
+	if os.Getenv("OLLAMA_INTEGRATION_TEST") != "1" {
+		t.Skip("set OLLAMA_INTEGRATION_TEST=1 to evaluate real semantic embeddings")
+	}
+	evaluations := loadEvaluations(t)
+	processed := processEvaluationFixture(t, evaluations.Fixture)
+	dimensionText := envOr("OLLAMA_EMBEDDING_DIMENSION", strconv.Itoa(embedding.DefaultOllamaDimension))
+	dimension, err := strconv.Atoi(dimensionText)
+	if err != nil || dimension <= 0 {
+		t.Fatalf("OLLAMA_EMBEDDING_DIMENSION = %q", dimensionText)
+	}
+	embedder, err := embedding.NewOllama(embedding.OllamaConfig{
+		BaseURL:   envOr("OLLAMA_BASE_URL", embedding.DefaultOllamaBaseURL),
+		Model:     envOr("OLLAMA_EMBEDDING_MODEL", embedding.DefaultOllamaModel),
+		Dimension: dimension,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	// This threshold is evaluated independently from the lexical fake baseline.
+	runRetrievalBaseline(t, ctx, evaluations, processed, embedder, 0.50)
+}
+
+func loadEvaluations(t *testing.T) evaluationFile {
+	t.Helper()
 	data, err := os.ReadFile("rag_cases.json")
 	if err != nil {
 		t.Fatal(err)
@@ -24,22 +63,29 @@ func TestFakeEmbeddingRetrievalBaseline(t *testing.T) {
 	if err := json.Unmarshal(data, &evaluations); err != nil {
 		t.Fatal(err)
 	}
-	processed := processEvaluationFixture(t, evaluations.Fixture)
-	embedder, err := embedding.NewFake(embedding.DefaultFakeDimension)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return evaluations
+}
+
+func runRetrievalBaseline(
+	t *testing.T,
+	ctx context.Context,
+	evaluations evaluationFile,
+	processed document.ProcessResult,
+	embedder embedding.Embedder,
+	minSimilarity float64,
+) {
+	t.Helper()
 	texts := make([]string, len(processed.Chunks))
 	for index, chunk := range processed.Chunks {
 		texts[index] = chunk.Content
 	}
-	vectors, err := embedder.EmbedDocuments(context.Background(), texts)
+	vectors, err := embedder.EmbedDocuments(ctx, texts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := newMemoryVectorSearcher(processed.Chunks, vectors)
 	retriever, err := rag.NewRetriever(embedder, store, rag.RetrieverConfig{
-		CandidateK: 8, TopK: 4, MinSimilarity: 0.20, NeighborWindow: 1, MaxSources: 8,
+		CandidateK: 8, TopK: 4, MinSimilarity: minSimilarity, NeighborWindow: 1, MaxSources: 8,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +93,7 @@ func TestFakeEmbeddingRetrievalBaseline(t *testing.T) {
 
 	for _, testCase := range evaluations.Cases {
 		t.Run(testCase.ID, func(t *testing.T) {
-			sources, err := retriever.Retrieve(context.Background(), testCase.Question)
+			sources, err := retriever.Retrieve(ctx, testCase.Question)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -73,6 +119,13 @@ func TestFakeEmbeddingRetrievalBaseline(t *testing.T) {
 			}
 		})
 	}
+}
+
+func envOr(name, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+		return value
+	}
+	return fallback
 }
 
 func processEvaluationFixture(t *testing.T, fixture string) document.ProcessResult {

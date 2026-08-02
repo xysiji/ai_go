@@ -9,56 +9,62 @@ import (
 )
 
 const (
-	defaultHTTPHost        = "127.0.0.1"
-	defaultLogLevel        = "info"
-	defaultShutdownTimeout = 5 * time.Second
-	defaultLLMProvider     = "fake"
-	defaultLLMBaseURL      = "https://api.deepseek.com"
-	defaultLLMModel        = "deepseek-v4-flash"
-	defaultLLMTimeout      = 30 * time.Second
-	defaultLLMMaxTokens    = 512
-	defaultMySQLHost       = "127.0.0.1"
-	defaultMySQLPort       = 3306
-	defaultMySQLDatabase   = "ai_go"
-	defaultMySQLUser       = "ai_go"
-	defaultMySQLTimeout    = 10 * time.Second
-	defaultMySQLMaxOpen    = 10
-	defaultMySQLMaxIdle    = 5
-	defaultMySQLLifetime   = 30 * time.Minute
-	defaultContextMessages = 20
-	defaultContextTokens   = 4096
-	defaultMessageOverhead = 4
-	defaultRedisHost       = "127.0.0.1"
-	defaultRedisPort       = 6379
-	defaultRedisDB         = 0
-	defaultRedisTimeout    = 3 * time.Second
-	defaultRedisOperation  = 300 * time.Millisecond
-	defaultRedisPoolSize   = 10
-	defaultRedisContextTTL = 30 * time.Minute
-	defaultDocumentRoot    = "uploads"
-	defaultDocumentBytes   = 5 * 1024 * 1024
-	defaultChunkSize       = 800
-	defaultChunkOverlap    = 120
-	defaultMinChunkSize    = 120
-	defaultChunkVersion    = "v1"
-	defaultEmbedding       = "fake"
-	defaultEmbeddingDim    = 128
-	defaultEmbeddingBatch  = 32
-	defaultVectorNamespace = "rag"
-	defaultVectorVersion   = "v1"
-	defaultVectorExact     = true
-	defaultVectorOperation = 10 * time.Second
-	defaultRAGAnswerMode   = "mixed"
-	defaultRAGCandidateK   = 8
-	defaultRAGTopK         = 4
-	defaultRAGSimilarity   = 0.20
-	defaultRAGNeighbors    = 1
-	defaultRAGMaxSources   = 8
+	defaultHTTPHost           = "127.0.0.1"
+	defaultLogLevel           = "info"
+	defaultShutdownTimeout    = 5 * time.Second
+	defaultLLMProvider        = "fake"
+	defaultLLMBaseURL         = "https://api.deepseek.com"
+	defaultLLMModel           = "deepseek-v4-flash"
+	defaultLLMTimeout         = 30 * time.Second
+	defaultLLMMaxTokens       = 512
+	defaultMySQLHost          = "127.0.0.1"
+	defaultMySQLPort          = 3306
+	defaultMySQLDatabase      = "ai_go"
+	defaultMySQLUser          = "ai_go"
+	defaultMySQLTimeout       = 10 * time.Second
+	defaultMySQLMaxOpen       = 10
+	defaultMySQLMaxIdle       = 5
+	defaultMySQLLifetime      = 30 * time.Minute
+	defaultContextMessages    = 20
+	defaultContextTokens      = 4096
+	defaultMessageOverhead    = 4
+	defaultRedisHost          = "127.0.0.1"
+	defaultRedisPort          = 6379
+	defaultRedisDB            = 0
+	defaultRedisTimeout       = 3 * time.Second
+	defaultRedisOperation     = 300 * time.Millisecond
+	defaultRedisPoolSize      = 10
+	defaultRedisContextTTL    = 30 * time.Minute
+	defaultDocumentRoot       = "uploads"
+	defaultDocumentBytes      = 5 * 1024 * 1024
+	defaultChunkSize          = 800
+	defaultChunkOverlap       = 120
+	defaultMinChunkSize       = 120
+	defaultChunkVersion       = "v1"
+	defaultEmbedding          = "fake"
+	defaultFakeEmbeddingDim   = 128
+	defaultOllamaEmbeddingDim = 1024
+	defaultEmbeddingBaseURL   = "http://127.0.0.1:11434"
+	defaultEmbeddingModel     = "qwen3-embedding:0.6b"
+	defaultEmbeddingTimeout   = 30 * time.Second
+	defaultEmbeddingBatch     = 32
+	defaultVectorNamespace    = "rag"
+	defaultVectorVersion      = "v1"
+	defaultVectorExact        = true
+	defaultVectorOperation    = 10 * time.Second
+	defaultRAGAnswerMode      = "mixed"
+	defaultRAGCandidateK      = 8
+	defaultRAGTopK            = 4
+	defaultRAGSimilarity      = 0.20
+	defaultRAGNeighbors       = 1
+	defaultRAGMaxSources      = 8
 )
 
 const (
-	LLMProviderFake     = "fake"
-	LLMProviderDeepSeek = "deepseek"
+	LLMProviderFake         = "fake"
+	LLMProviderDeepSeek     = "deepseek"
+	EmbeddingProviderFake   = "fake"
+	EmbeddingProviderOllama = "ollama"
 )
 
 type LLMConfig struct {
@@ -110,6 +116,9 @@ type DocumentConfig struct {
 
 type EmbeddingConfig struct {
 	Provider  string
+	BaseURL   string
+	Model     string
+	Timeout   time.Duration
 	Dimension int
 	BatchSize int
 }
@@ -268,10 +277,14 @@ func loadRAGConfig() (RAGConfig, error) {
 
 func loadEmbeddingConfig() (EmbeddingConfig, error) {
 	provider := strings.ToLower(optional("EMBEDDING_PROVIDER", defaultEmbedding))
-	if provider != defaultEmbedding {
-		return EmbeddingConfig{}, fmt.Errorf("EMBEDDING_PROVIDER must be fake in the current stage")
+	if provider != EmbeddingProviderFake && provider != EmbeddingProviderOllama {
+		return EmbeddingConfig{}, fmt.Errorf("EMBEDDING_PROVIDER must be one of fake, ollama")
 	}
-	dimension, err := parsePositiveInt("EMBEDDING_DIMENSION", defaultEmbeddingDim)
+	defaultDimension := defaultFakeEmbeddingDim
+	if provider == EmbeddingProviderOllama {
+		defaultDimension = defaultOllamaEmbeddingDim
+	}
+	dimension, err := parsePositiveInt("EMBEDDING_DIMENSION", defaultDimension)
 	if err != nil {
 		return EmbeddingConfig{}, err
 	}
@@ -279,7 +292,25 @@ func loadEmbeddingConfig() (EmbeddingConfig, error) {
 	if err != nil {
 		return EmbeddingConfig{}, err
 	}
-	return EmbeddingConfig{Provider: provider, Dimension: dimension, BatchSize: batchSize}, nil
+	timeoutText := optional("EMBEDDING_TIMEOUT", defaultEmbeddingTimeout.String())
+	timeout, err := time.ParseDuration(timeoutText)
+	if err != nil || timeout <= 0 {
+		return EmbeddingConfig{}, fmt.Errorf("EMBEDDING_TIMEOUT must be a positive duration")
+	}
+	config := EmbeddingConfig{
+		Provider: provider, Dimension: dimension, BatchSize: batchSize, Timeout: timeout,
+	}
+	if provider == EmbeddingProviderOllama {
+		config.BaseURL = optional("EMBEDDING_BASE_URL", defaultEmbeddingBaseURL)
+		config.Model = optional("EMBEDDING_MODEL", defaultEmbeddingModel)
+		if strings.TrimSpace(config.BaseURL) == "" {
+			return EmbeddingConfig{}, fmt.Errorf("EMBEDDING_BASE_URL is required when EMBEDDING_PROVIDER=ollama")
+		}
+		if strings.TrimSpace(config.Model) == "" {
+			return EmbeddingConfig{}, fmt.Errorf("EMBEDDING_MODEL is required when EMBEDDING_PROVIDER=ollama")
+		}
+	}
+	return config, nil
 }
 
 func loadVectorConfig() (VectorConfig, error) {

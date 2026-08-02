@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,10 +89,7 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	embedder, err := embedding.NewFake(embedding.DefaultFakeDimension)
-	if err != nil {
-		t.Fatal(err)
-	}
+	embedder := buildIntegrationEmbedder(t)
 	vectorStore, err := redisvector.New(redisClient, redisvector.Config{
 		Namespace: namespace, IndexVersion: "v1", EmbeddingModel: embedder.ModelName(),
 		Dimension: embedder.Dimension(), ChunkVersion: "v1",
@@ -133,8 +131,12 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 		t.Fatalf("duplicate upload was not idempotent: first=%+v second=%+v", created, duplicate)
 	}
 
+	minSimilarity := 0.20
+	if embedder.ModelName() != embedding.DefaultFakeModelName {
+		minSimilarity = 0.50
+	}
 	retriever, err := rag.NewRetriever(embedder, vectorStore, rag.RetrieverConfig{
-		CandidateK: 8, TopK: 4, MinSimilarity: 0.20, NeighborWindow: 1, MaxSources: 8,
+		CandidateK: 8, TopK: 4, MinSimilarity: minSimilarity, NeighborWindow: 1, MaxSources: 8,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -165,6 +167,27 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 	if err != nil || len(chunks) != 0 {
 		t.Fatalf("vector chunks after delete = %+v, %v", chunks, err)
 	}
+}
+
+func buildIntegrationEmbedder(t *testing.T) embedding.Embedder {
+	t.Helper()
+	if envOr("E2E_EMBEDDING_PROVIDER", embedding.ProviderFake) == embedding.ProviderOllama {
+		embedder, err := embedding.NewOllama(embedding.OllamaConfig{
+			BaseURL:   envOr("OLLAMA_BASE_URL", embedding.DefaultOllamaBaseURL),
+			Model:     envOr("OLLAMA_EMBEDDING_MODEL", embedding.DefaultOllamaModel),
+			Dimension: embedding.DefaultOllamaDimension,
+			Client:    &http.Client{Timeout: 2 * time.Minute},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return embedder
+	}
+	embedder, err := embedding.NewFake(embedding.DefaultFakeDimension)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return embedder
 }
 
 func ingestFixture(t *testing.T, ctx context.Context, service *knowledge.Service, fixture string) knowledge.Document {

@@ -12,6 +12,11 @@ var (
 	ErrEmptyText     = errors.New("text to embed must not be empty")
 )
 
+const (
+	ProviderFake   = "fake"
+	ProviderOllama = "ollama"
+)
+
 // Embedder converts documents and queries into vectors in the same vector
 // space. Implementations must always return Dimension() values per vector.
 type Embedder interface {

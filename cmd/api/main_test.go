@@ -52,3 +52,17 @@ func TestBuildProviderCreatesFakeProvider(t *testing.T) {
 		t.Fatal("buildProvider() provider = nil")
 	}
 }
+
+func TestBuildEmbedderCreatesConfiguredProvider(t *testing.T) {
+	embedder, err := buildEmbedder(config.EmbeddingConfig{
+		Provider:  config.EmbeddingProviderFake,
+		Dimension: 32,
+		Timeout:   time.Second,
+	})
+	if err != nil {
+		t.Fatalf("buildEmbedder() error = %v", err)
+	}
+	if embedder.Dimension() != 32 {
+		t.Fatalf("buildEmbedder() dimension = %d, want 32", embedder.Dimension())
+	}
+}

@@ -50,8 +50,8 @@ func TestLoad(t *testing.T) {
 		cfg.Document.ChunkOverlap != defaultChunkOverlap {
 		t.Fatalf("Document defaults = %+v", cfg.Document)
 	}
-	if cfg.Embedding.Provider != defaultEmbedding || cfg.Embedding.Dimension != defaultEmbeddingDim ||
-		cfg.Embedding.BatchSize != defaultEmbeddingBatch {
+	if cfg.Embedding.Provider != defaultEmbedding || cfg.Embedding.Dimension != defaultFakeEmbeddingDim ||
+		cfg.Embedding.BatchSize != defaultEmbeddingBatch || cfg.Embedding.Timeout != defaultEmbeddingTimeout {
 		t.Fatalf("Embedding defaults = %+v", cfg.Embedding)
 	}
 	if cfg.Vector.Namespace != defaultVectorNamespace || cfg.Vector.IndexVersion != defaultVectorVersion ||
@@ -294,6 +294,7 @@ func TestLoadEmbeddingAndVectorConfig(t *testing.T) {
 	t.Setenv("EMBEDDING_PROVIDER", "fake")
 	t.Setenv("EMBEDDING_DIMENSION", "64")
 	t.Setenv("EMBEDDING_BATCH_SIZE", "8")
+	t.Setenv("EMBEDDING_TIMEOUT", "12s")
 	t.Setenv("VECTOR_NAMESPACE", "test:rag")
 	t.Setenv("VECTOR_INDEX_VERSION", "v-test")
 	t.Setenv("VECTOR_EXACT_SEARCH", "false")
@@ -303,10 +304,33 @@ func TestLoadEmbeddingAndVectorConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Embedding.Dimension != 64 || cfg.Embedding.BatchSize != 8 ||
+	if cfg.Embedding.Provider != EmbeddingProviderFake || cfg.Embedding.Dimension != 64 ||
+		cfg.Embedding.BatchSize != 8 || cfg.Embedding.Timeout != 12*time.Second ||
 		cfg.Vector.Namespace != "test:rag" || cfg.Vector.IndexVersion != "v-test" || cfg.Vector.ExactSearch ||
 		cfg.Vector.OperationTimeout != 4*time.Second {
 		t.Fatalf("embedding/vector config = %+v / %+v", cfg.Embedding, cfg.Vector)
+	}
+}
+
+func TestLoadOllamaEmbeddingConfig(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("EMBEDDING_PROVIDER", "ollama")
+	t.Setenv("EMBEDDING_BASE_URL", "http://ollama.internal:11434")
+	t.Setenv("EMBEDDING_MODEL", "test-embedding")
+	t.Setenv("EMBEDDING_TIMEOUT", "45s")
+	// An empty value selects the provider-specific 1024-dimensional default.
+	t.Setenv("EMBEDDING_DIMENSION", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Embedding.Provider != EmbeddingProviderOllama ||
+		cfg.Embedding.BaseURL != "http://ollama.internal:11434" ||
+		cfg.Embedding.Model != "test-embedding" ||
+		cfg.Embedding.Dimension != defaultOllamaEmbeddingDim ||
+		cfg.Embedding.Timeout != 45*time.Second {
+		t.Fatalf("Ollama embedding config = %+v", cfg.Embedding)
 	}
 }
 
@@ -352,6 +376,7 @@ func TestLoadRejectsInvalidEmbeddingAndVectorConfig(t *testing.T) {
 		{key: "EMBEDDING_PROVIDER", value: "unknown"},
 		{key: "EMBEDDING_DIMENSION", value: "0"},
 		{key: "EMBEDDING_BATCH_SIZE", value: "0"},
+		{key: "EMBEDDING_TIMEOUT", value: "0s"},
 		{key: "VECTOR_EXACT_SEARCH", value: "maybe"},
 		{key: "VECTOR_OPERATION_TIMEOUT", value: "0s"},
 	}

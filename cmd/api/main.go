@@ -155,7 +155,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create document processor: %w", err)
 	}
-	embedder, err := embedding.NewFake(cfg.Embedding.Dimension)
+	embedder, err := buildEmbedder(cfg.Embedding)
 	if err != nil {
 		return fmt.Errorf("create embedding provider: %w", err)
 	}
@@ -250,6 +250,16 @@ func configuredModelName(cfg config.LLMConfig) string {
 		return "fake"
 	}
 	return cfg.Model
+}
+
+func buildEmbedder(cfg config.EmbeddingConfig) (embedding.Embedder, error) {
+	return embedding.New(embedding.Config{
+		Provider:  cfg.Provider,
+		BaseURL:   cfg.BaseURL,
+		Model:     cfg.Model,
+		Dimension: cfg.Dimension,
+		Client:    &http.Client{Timeout: cfg.Timeout},
+	})
 }
 
 func buildProvider(cfg config.LLMConfig) (llm.Provider, error) {

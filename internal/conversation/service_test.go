@@ -30,7 +30,7 @@ func TestGenerationPersistsCompletedAssistantAndUsesHistory(t *testing.T) {
 	}}}
 	service := newTestService(t, repository, provider)
 
-	prepared, err := service.PrepareStream(context.Background(), 1, "新问题")
+	prepared, err := service.PrepareStream(context.Background(), 1, 1, "新问题")
 	if err != nil {
 		t.Fatalf("PrepareStream() error = %v", err)
 	}
@@ -93,8 +93,9 @@ func TestRAGUsesGroundedPromptButStoresOriginalConversation(t *testing.T) {
 	service := newTestServiceWithGrounder(t, repository, provider, grounder)
 
 	prepared, err := service.PrepareStreamWithOptions(
-		context.Background(), 1, "原始问题", StreamOptions{UseRAG: true},
-	)
+		context.Background(), 1,
+		1, "原始问题", StreamOptions{UseRAG: true})
+
 	if err != nil {
 		t.Fatalf("PrepareStreamWithOptions() error = %v", err)
 	}
@@ -123,8 +124,8 @@ func TestRAGRequiresConfiguredGrounder(t *testing.T) {
 	repository.sessions[1] = Session{ID: 1}
 	service := newTestService(t, repository, &stubProvider{})
 	if _, err := service.PrepareStreamWithOptions(
-		context.Background(), 1, "question", StreamOptions{UseRAG: true},
-	); !errors.Is(err, ErrRAGUnavailable) {
+		context.Background(), 1,
+		1, "question", StreamOptions{UseRAG: true}); !errors.Is(err, ErrRAGUnavailable) {
 		t.Fatalf("PrepareStreamWithOptions() error = %v", err)
 	}
 }
@@ -138,7 +139,7 @@ func TestGenerationPersistsFailedPartialResponse(t *testing.T) {
 		streamErr: streamFailure,
 	}}
 	service := newTestService(t, repository, provider)
-	prepared, err := service.PrepareStream(context.Background(), 1, "question")
+	prepared, err := service.PrepareStream(context.Background(), 1, 1, "question")
 	if err != nil {
 		t.Fatalf("PrepareStream() error = %v", err)
 	}
@@ -178,7 +179,7 @@ func TestPrepareStreamUsesMatchingCacheVersion(t *testing.T) {
 	}}}
 	service := newTestServiceWithStore(t, repository, provider, store)
 
-	prepared, err := service.PrepareStream(context.Background(), 1, "current")
+	prepared, err := service.PrepareStream(context.Background(), 1, 1, "current")
 	if err != nil {
 		t.Fatalf("PrepareStream() error = %v", err)
 	}
@@ -222,7 +223,7 @@ func TestPrepareStreamRebuildsStaleOrUnavailableCache(t *testing.T) {
 			}}}
 			service := newTestServiceWithStore(t, repository, provider, store)
 
-			prepared, err := service.PrepareStream(context.Background(), 1, "current")
+			prepared, err := service.PrepareStream(context.Background(), 1, 1, "current")
 			if err != nil {
 				t.Fatalf("PrepareStream() error = %v", err)
 			}
@@ -263,7 +264,7 @@ func TestGenerationPersistsCancellationWithDetachedContext(t *testing.T) {
 	repository.sessions[1] = Session{ID: 1}
 	provider := &stubProvider{useContextError: true}
 	service := newTestService(t, repository, provider)
-	prepared, err := service.PrepareStream(context.Background(), 1, "question")
+	prepared, err := service.PrepareStream(context.Background(), 1, 1, "question")
 	if err != nil {
 		t.Fatalf("PrepareStream() error = %v", err)
 	}
@@ -287,7 +288,7 @@ func TestGenerationRejectsCompletedEmptyResponse(t *testing.T) {
 		{Type: llm.EventCompleted, FinishReason: "stop"},
 	}}}
 	service := newTestService(t, repository, provider)
-	prepared, err := service.PrepareStream(context.Background(), 1, "question")
+	prepared, err := service.PrepareStream(context.Background(), 1, 1, "question")
 	if err != nil {
 		t.Fatalf("PrepareStream() error = %v", err)
 	}
@@ -320,17 +321,17 @@ func TestPrepareStreamRejectsConcurrentGenerationForSameSession(t *testing.T) {
 	}}}
 	service := newTestService(t, repository, provider)
 
-	first, err := service.PrepareStream(context.Background(), 1, "first")
+	first, err := service.PrepareStream(context.Background(), 1, 1, "first")
 	if err != nil {
 		t.Fatalf("first PrepareStream() error = %v", err)
 	}
-	if _, err := service.PrepareStream(context.Background(), 1, "second"); !errors.Is(err, ErrSessionBusy) {
+	if _, err := service.PrepareStream(context.Background(), 1, 1, "second"); !errors.Is(err, ErrSessionBusy) {
 		t.Fatalf("second PrepareStream() error = %v, want ErrSessionBusy", err)
 	}
 	if err := first.Abort(context.Background()); err != nil {
 		t.Fatalf("Abort() error = %v", err)
 	}
-	third, err := service.PrepareStream(context.Background(), 1, "third")
+	third, err := service.PrepareStream(context.Background(), 1, 1, "third")
 	if err != nil {
 		t.Fatalf("third PrepareStream() error = %v", err)
 	}
@@ -343,14 +344,30 @@ func TestServiceValidatesSessionAndInput(t *testing.T) {
 	repository := newStubRepository()
 	service := newTestService(t, repository, &stubProvider{})
 
-	if _, err := service.PrepareStream(context.Background(), 99, "question"); !errors.Is(err, ErrSessionNotFound) {
+	if _, err := service.PrepareStream(context.Background(), 1, 99, "question"); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("PrepareStream() error = %v, want ErrSessionNotFound", err)
 	}
-	if _, err := service.PrepareStream(context.Background(), 1, "   "); !errors.Is(err, ErrQuestionRequired) {
+	if _, err := service.PrepareStream(context.Background(), 1, 1, "   "); !errors.Is(err, ErrQuestionRequired) {
 		t.Fatalf("PrepareStream() error = %v, want ErrQuestionRequired", err)
 	}
-	if _, err := service.CreateSession(context.Background(), strings.Repeat("长", 201)); !errors.Is(err, ErrTitleTooLong) {
+	if _, err := service.CreateSession(context.Background(), 1, strings.Repeat("长", 201)); !errors.Is(err, ErrTitleTooLong) {
 		t.Fatalf("CreateSession() error = %v, want ErrTitleTooLong", err)
+	}
+}
+
+func TestServiceRejectsSessionOwnedByAnotherUser(t *testing.T) {
+	repository := newStubRepository()
+	repository.sessions[1] = Session{ID: 1, UserID: 7}
+	service := newTestService(t, repository, &stubProvider{})
+
+	if _, err := service.ListMessages(context.Background(), 8, 1); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("ListMessages() error = %v, want ErrSessionNotFound", err)
+	}
+	if _, err := service.PrepareStream(context.Background(), 8, 1, "question"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("PrepareStream() error = %v, want ErrSessionNotFound", err)
+	}
+	if got := len(repository.messages[1]); got != 0 {
+		t.Fatalf("cross-user request created %d messages", got)
 	}
 }
 
@@ -377,7 +394,7 @@ func TestPrepareStreamRejectsOversizedQuestionBeforeCreatingTurn(t *testing.T) {
 		t.Fatalf("NewService() error = %v", err)
 	}
 
-	_, err = service.PrepareStream(context.Background(), 1, "12345678")
+	_, err = service.PrepareStream(context.Background(), 1, 1, "12345678")
 	if !errors.Is(err, ErrQuestionTooLarge) {
 		t.Fatalf("PrepareStream() error = %v, want ErrQuestionTooLarge", err)
 	}
@@ -408,40 +425,51 @@ func newStubRepository() *stubRepository {
 	}
 }
 
-func (r *stubRepository) CreateSession(_ context.Context, title string) (Session, error) {
+func (r *stubRepository) CreateSession(_ context.Context, userID uint64, title string) (Session, error) {
 	r.nextID++
-	session := Session{ID: r.nextID, Title: title, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	session := Session{ID: r.nextID, UserID: userID, Title: title, CreatedAt: time.Now(), UpdatedAt: time.Now()}
 	r.sessions[session.ID] = session
 	return session, nil
 }
 
-func (r *stubRepository) ListSessions(context.Context) ([]Session, error) {
+func (r *stubRepository) ListSessions(_ context.Context, userID uint64) ([]Session, error) {
 	sessions := make([]Session, 0, len(r.sessions))
 	for _, session := range r.sessions {
-		sessions = append(sessions, session)
+		if session.UserID == 0 || session.UserID == userID {
+			sessions = append(sessions, session)
+		}
 	}
 	return sessions, nil
 }
 
-func (r *stubRepository) GetSession(_ context.Context, sessionID uint64) (Session, error) {
+func (r *stubRepository) GetSession(_ context.Context, userID, sessionID uint64) (Session, error) {
 	session, exists := r.sessions[sessionID]
-	if !exists {
+	if !exists || (session.UserID != 0 && session.UserID != userID) {
 		return Session{}, ErrSessionNotFound
+	}
+	if session.UserID == 0 {
+		session.UserID = userID
 	}
 	return session, nil
 }
 
-func (r *stubRepository) ListMessages(_ context.Context, sessionID uint64) ([]Message, error) {
+func (r *stubRepository) ListMessages(_ context.Context, userID, sessionID uint64) ([]Message, error) {
 	r.listMessageCalls++
+	if _, err := r.GetSession(context.Background(), userID, sessionID); err != nil {
+		return nil, err
+	}
 	return append([]Message(nil), r.messages[sessionID]...), nil
 }
 
 func (r *stubRepository) CreateTurn(
 	_ context.Context,
-	sessionID uint64,
+	userID, sessionID uint64,
 	question string,
 	model string,
 ) (Message, Message, uint64, error) {
+	if _, err := r.GetSession(context.Background(), userID, sessionID); err != nil {
+		return Message{}, Message{}, 0, err
+	}
 	r.nextID++
 	user := Message{
 		ID: r.nextID, SessionID: sessionID, Role: RoleUser,
@@ -461,6 +489,7 @@ func (r *stubRepository) CreateTurn(
 
 func (r *stubRepository) FinalizeAssistant(
 	_ context.Context,
+	_ uint64,
 	messageID uint64,
 	content string,
 	status MessageStatus,
@@ -481,7 +510,7 @@ type stubGrounder struct {
 	err    error
 }
 
-func (g *stubGrounder) Ground(context.Context, string) (grounding.Result, error) {
+func (g *stubGrounder) Ground(context.Context, uint64, string) (grounding.Result, error) {
 	return g.result, g.err
 }
 

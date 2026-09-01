@@ -24,7 +24,9 @@
 - FakeProvider 本地无成本调试；
 - DeepSeek OpenAI-compatible Chat Completions 接入；
 - SSE `meta → delta → done/error` 流式响应；
-- Docker Compose + MySQL 8.4 + Redis 8.4；
+- API 多阶段 Docker 镜像，以及开发/生产两套完整 Compose；
+- 版本化 MySQL SQL migration、旧库安全基线和独立回滚命令；
+- `/healthz` 存活检查、`/readyz` 依赖就绪检查和 OpenAPI 3.1 契约；
 - Session 与完整消息历史持久化；
 - assistant `pending/completed/failed/cancelled` 状态流转；
 - 同一 Session 的进程内并发生成限制；
@@ -53,6 +55,7 @@
 - 模型成功结束但正文为空时按失败处理，禁止伪成功；
 - 每个请求返回 `X-Request-ID`，日志记录请求、会话、Provider、模型、首片段耗时、总耗时、检索耗时和错误层；
 - 单元测试、Docker MySQL/Redis 集成测试，以及真实入库到检索的组合集成测试；
+- GitHub Actions 格式、模块、竞态、静态检查、构建和真实依赖集成流水线；
 - FakeProvider 自动演示普通多轮、RAG、缓存重建和断连取消。
 
 ## 调用链
@@ -103,11 +106,20 @@ Document Upload API
 - Go 1.24 或兼容版本；
 - Docker Desktop 和 Docker Compose。
 
-启动 MySQL 和 Redis：
+使用 FakeProvider/FakeEmbedder 一条命令启动 API、MySQL 和 Redis：
 
 ```powershell
-docker compose up -d
+docker compose up -d --build
 docker compose ps
+Invoke-RestMethod http://127.0.0.1:8080/readyz
+```
+
+开发 Compose 使用明确的本地默认密码，不能作为生产配置。API 契约可从 `http://127.0.0.1:8080/openapi.yaml` 获取。
+
+如果需要在宿主机直接运行 Go 服务，只启动依赖：
+
+```powershell
+docker compose up -d mysql redis
 ```
 
 设置本机 Go 服务使用的环境变量：
@@ -115,6 +127,9 @@ docker compose ps
 ```powershell
 $env:APP_NAME = "ai_go"
 $env:HTTP_PORT = "8080"
+$env:AUTH_JWT_SECRET = "replace-with-at-least-32-random-bytes"
+$env:AUTH_JWT_ISSUER = "ai_go"
+$env:AUTH_TOKEN_TTL = "24h"
 $env:MYSQL_HOST = "127.0.0.1"
 $env:MYSQL_PORT = "3306"
 $env:MYSQL_DATABASE = "ai_go"
@@ -149,7 +164,7 @@ $env:LLM_PROVIDER = "fake"
 go run .\cmd\api
 ```
 
-应用启动时会检查 MySQL、自动创建当前版本所需表，并修复上次异常退出遗留的 pending 消息。Redis 不可用时服务仍可启动并从 MySQL 读取历史。默认使用 FakeProvider，不会产生模型 API 费用。
+应用启动时先应用嵌入二进制的版本化 SQL migration，再检查 MySQL 并修复上次异常退出遗留的 pending 消息。Redis 不可用时服务仍可启动并从 MySQL 读取历史，但 `/readyz` 会保持 `503`，因为完整的 RAG 能力尚未就绪。默认使用 FakeProvider，不会产生模型 API 费用。
 
 ### 使用 D 盘 Ollama 语义向量
 
@@ -178,7 +193,9 @@ Ollama 只在本机执行向量推理，不会消耗 DeepSeek 额度。切换 Em
 
 ## 健康检查与可观测性
 
-`GET /healthz` 是进程存活检查，不是所有依赖的就绪证明。MySQL 是事实源，应用启动时连接失败会直接退出；Redis 是可重建缓存和向量索引，启动时不可用会进入降级状态：普通聊天可从 MySQL 重建上下文，RAG 检索则返回 `503 RAG_UNAVAILABLE`。
+`GET /healthz` 只检查进程存活。`GET /readyz` 分别检查 MySQL、Redis 和当前配置的向量索引 Manifest/维度：全部正常时返回 `200 ready`，任一依赖异常时返回 `503 not_ready`。MySQL 是事实源，应用启动时连接失败会直接退出；Redis 不可用时普通聊天仍可从 MySQL 重建上下文，RAG 检索返回 `503 RAG_UNAVAILABLE`。
+
+`GET /openapi.yaml` 返回 OpenAPI 3.1 契约，包含鉴权、会话、SSE、文档和运维接口。
 
 所有响应都带有 `X-Request-ID`。客户端可以传入由字母、数字、`-`、`_`、`.` 组成且不超过 128 字符的请求 ID；非法或缺失时由服务端生成。结构化日志至少覆盖：
 
@@ -226,9 +243,18 @@ FakeEmbedder 只用于无成本打通和测试链路，它是确定性的词法�
 创建会话：
 
 ```powershell
+$credentials = @{ username = "alice"; password = "change-this-password" } | ConvertTo-Json -Compress
+$auth = Invoke-RestMethod `
+  -Method Post `
+  -Uri "http://127.0.0.1:8080/api/v1/auth/register" `
+  -ContentType "application/json" `
+  -Body $credentials
+$headers = @{ Authorization = "Bearer $($auth.access_token)" }
+
 $session = Invoke-RestMethod `
   -Method Post `
   -Uri "http://127.0.0.1:8080/api/v1/sessions" `
+  -Headers $headers `
   -ContentType "application/json" `
   -Body '{"title":"Go learning"}'
 ```
@@ -239,6 +265,7 @@ $session = Invoke-RestMethod `
 $body = @{ question = "Explain Go context briefly." } | ConvertTo-Json -Compress
 $body | curl.exe -N `
   -H "Content-Type: application/json" `
+  -H "Authorization: Bearer $($auth.access_token)" `
   --data-binary '@-' `
   "http://127.0.0.1:8080/api/v1/sessions/$($session.id)/stream"
 ```
@@ -253,6 +280,7 @@ $body = @{
 
 $body | curl.exe -N `
   -H "Content-Type: application/json; charset=utf-8" `
+  -H "Authorization: Bearer $($auth.access_token)" `
   --data-binary '@-' `
   "http://127.0.0.1:8080/api/v1/sessions/$($session.id)/stream"
 ```
@@ -268,24 +296,27 @@ meta → sources → delta... → done
 查询会话与消息：
 
 ```powershell
-Invoke-RestMethod "http://127.0.0.1:8080/api/v1/sessions"
-Invoke-RestMethod "http://127.0.0.1:8080/api/v1/sessions/$($session.id)/messages"
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/sessions" -Headers $headers
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/sessions/$($session.id)/messages" -Headers $headers
 ```
 
 上传、查询和删除知识文档：
 
 ```powershell
 $document = curl.exe -sS `
+  -H "Authorization: Bearer $($auth.access_token)" `
   -F "file=@internal/document/testdata/standard_project.md;type=text/markdown" `
   "http://127.0.0.1:8080/api/v1/documents" | ConvertFrom-Json
 
-Invoke-RestMethod "http://127.0.0.1:8080/api/v1/documents"
-Invoke-RestMethod -Method Delete "http://127.0.0.1:8080/api/v1/documents/$($document.id)"
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/documents" -Headers $headers
+Invoke-RestMethod -Method Delete "http://127.0.0.1:8080/api/v1/documents/$($document.id)" -Headers $headers
 ```
 
 正式接口：
 
 ```text
+POST /api/v1/auth/register
+POST /api/v1/auth/login
 GET  /api/v1/sessions
 POST /api/v1/sessions
 GET  /api/v1/sessions/:id/messages
@@ -294,6 +325,10 @@ GET  /api/v1/documents
 POST /api/v1/documents
 DELETE /api/v1/documents/:id
 ```
+
+除 `/healthz`、注册和登录外，`/api/v1` 接口都必须携带 `Authorization: Bearer <access_token>`。用户名为 3–32 位小写字母、数字、点、下划线或连字符，密码为 10–72 字节。Session、Document 和 Redis 向量检索均按令牌中的用户 ID 隔离；访问其他用户的资源统一返回“未找到”。
+
+从旧的单用户数据库升级时，临时同时设置 `AUTH_BOOTSTRAP_USERNAME` 和 `AUTH_BOOTSTRAP_PASSWORD`，启动迁移会把无所有者的 Session/Document 归给该用户。旧文档向量不包含用户元数据，因此迁移后文档标为 `failed`，登录该用户后重新上传即可重建隔离向量。如果发现无所有者记录但未配置 bootstrap 用户，服务会拒绝启动，避免把历史数据错误归属给新注册用户。
 
 旧的 `/api/v1/chat/stream` 临时接口已移除。
 
@@ -316,12 +351,21 @@ go run .\cmd\api
 
 ## 测试
 
-不连接外部服务的测试：
+Windows 一键执行格式、模块、单元测试、静态检查和构建：
 
 ```powershell
-go test -count=1 ./...
-go vet ./...
-go build ./...
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify.ps1
+```
+
+Linux/macOS：
+
+```bash
+bash ./scripts/verify.sh
+```
+
+CI 还会在 Linux 上执行 `go test -race`。单独运行固定 Fake RAG 基线：
+
+```powershell
 go test -count=1 -run TestFakeEmbeddingRetrievalBaseline -v ./evals
 ```
 
@@ -341,6 +385,7 @@ Docker MySQL 集成测试：
 ```powershell
 $env:MYSQL_INTEGRATION_TEST = "1"
 $env:MYSQL_PASSWORD = "ai_go_dev_password"
+go test -count=1 -run TestVersionedMigrationsAgainstMySQL -v ./internal/database/mysqlmigration
 go test -count=1 -run TestRepositoryAgainstMySQL -v ./internal/store/mysqlstore
 go test -count=1 -run TestRepositoryAgainstMySQL -v ./internal/store/mysqldocument
 ```
@@ -371,6 +416,42 @@ $env:E2E_EMBEDDING_PROVIDER = "ollama"
 go test -count=1 -run TestDocumentIngestionAndRetrievalAgainstDocker -v ./internal/knowledge
 ```
 
+## 数据库迁移
+
+API 启动时自动执行向上迁移。也可以独立执行：
+
+```powershell
+go run .\cmd\migrate up
+go run .\cmd\migrate version
+```
+
+回滚必须在停服、确认备份后显式执行，例如回滚一个版本：
+
+```powershell
+go run .\cmd\migrate down 1
+```
+
+容器内对应命令：
+
+```powershell
+docker compose run --rm --entrypoint /app/ai-go-migrate api version
+docker compose run --rm --entrypoint /app/ai-go-migrate api down 1
+```
+
+迁移器支持三种明确状态：全新空库从版本 1 开始；旧单用户完整 Schema 自动基线到版本 3，再增加用户隔离；已经由旧版 GORM 升级完成但没有迁移表的库基线到版本 6。不完整或混合 Schema 会拒绝启动，避免猜测式 DDL。生产回滚前必须先备份 MySQL；涉及所有权列的回滚会暂时使新版本 API 无法启动。
+
+## 生产部署
+
+复制生产环境变量模板并替换所有密码和密钥：
+
+```powershell
+Copy-Item .env.production.example .env.production
+docker compose --env-file .env.production -f compose.prod.yaml config -q
+docker compose --env-file .env.production -f compose.prod.yaml up -d --build
+```
+
+生产 Compose 不暴露 MySQL/Redis 端口，API 默认只绑定 `127.0.0.1`，适合由 Nginx 或其他 TLS 反向代理接入。示例 [`deploy/nginx.conf`](./deploy/nginx.conf) 已关闭代理缓冲并提高读写超时，避免 SSE 被攒包或提前断开。正式环境还应使用平台 Secret 管理，而不是把 `.env.production` 分发到不受控主机。
+
 ## 自动演示
 
 确保本机 Docker Desktop 已启动后执行：
@@ -395,13 +476,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1 -UseExist
 - FakeProvider 只验证流式协议和状态机，不代表回答质量；
 - `[KB-n]` 合法性校验只能阻止不存在的来源 ID，不能证明资料语义上支持对应结论；
 - 同一 Session 的并发限制当前是进程内锁，多副本部署需要重新设计分布式互斥；
-- `/healthz` 只表示进程存活，尚未拆分独立 `/readyz`；
-- 第一版没有登录、用户隔离、前端、DOCX/PDF/OCR 和网络搜索；
+- 当前鉴权使用 HS256 access token，尚未实现 refresh token、主动吊销、邮箱验证、找回密码和管理员角色；
+- 前端、DOCX/PDF/OCR 和网络搜索尚未实现；
 - Ollama 当前只承担 Embedding 推理；聊天生成仍使用 FakeProvider 或 DeepSeek，尚未实现 OllamaChatProvider。
 
 ## Docker 数据
 
-停止 MySQL 和 Redis 但保留数据：
+停止完整开发栈但保留数据：
 
 ```powershell
 docker compose down

@@ -1,4 +1,5 @@
 .env
+.env.production
 docs/
 uploads/
 bin/

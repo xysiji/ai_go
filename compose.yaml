@@ -1,6 +1,60 @@
 name: ai_go
 
 services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    environment:
+      APP_NAME: ai_go
+      HTTP_HOST: 0.0.0.0
+      HTTP_PORT: 8080
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SHUTDOWN_TIMEOUT: 10s
+      AUTH_JWT_SECRET: ${AUTH_JWT_SECRET:-ai_go_development_jwt_secret_change_me_1234567890}
+      AUTH_JWT_ISSUER: ${AUTH_JWT_ISSUER:-ai_go}
+      AUTH_TOKEN_TTL: ${AUTH_TOKEN_TTL:-24h}
+      AUTH_BOOTSTRAP_USERNAME: ${AUTH_BOOTSTRAP_USERNAME:-}
+      AUTH_BOOTSTRAP_PASSWORD: ${AUTH_BOOTSTRAP_PASSWORD:-}
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ai_go}
+      MYSQL_USER: ${MYSQL_USER:-ai_go}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ai_go_dev_password}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-ai_go_redis_dev_password}
+      DOCUMENT_ROOT: /app/uploads
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v4-flash}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fake}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://host.docker.internal:11434}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-qwen3-embedding:0.6b}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-128}
+      RAG_MIN_SIMILARITY: ${RAG_MIN_SIMILARITY:-0.20}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    ports:
+      - "${API_PORT:-8080}:8080"
+    volumes:
+      - uploads_data:/app/uploads
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    stop_grace_period: 15s
+
   mysql:
     image: mysql:8.4.9
     restart: unless-stopped
@@ -49,3 +103,4 @@ services:
 volumes:
   mysql_data:
   redis_data:
+  uploads_data:

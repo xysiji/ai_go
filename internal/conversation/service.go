@@ -117,7 +117,10 @@ func NewService(
 	}, nil
 }
 
-func (s *Service) CreateSession(ctx context.Context, title string) (Session, error) {
+func (s *Service) CreateSession(ctx context.Context, userID uint64, title string) (Session, error) {
+	if userID == 0 {
+		return Session{}, ErrSessionNotFound
+	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		title = defaultSessionTitle
@@ -125,26 +128,29 @@ func (s *Service) CreateSession(ctx context.Context, title string) (Session, err
 	if utf8.RuneCountInString(title) > maxSessionTitleRunes {
 		return Session{}, ErrTitleTooLong
 	}
-	session, err := s.repository.CreateSession(ctx, title)
+	session, err := s.repository.CreateSession(ctx, userID, title)
 	if err != nil {
 		return Session{}, fmt.Errorf("create session: %w", err)
 	}
 	return session, nil
 }
 
-func (s *Service) ListSessions(ctx context.Context) ([]Session, error) {
-	sessions, err := s.repository.ListSessions(ctx)
+func (s *Service) ListSessions(ctx context.Context, userID uint64) ([]Session, error) {
+	if userID == 0 {
+		return nil, ErrSessionNotFound
+	}
+	sessions, err := s.repository.ListSessions(ctx, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list sessions: %w", err)
 	}
 	return sessions, nil
 }
 
-func (s *Service) ListMessages(ctx context.Context, sessionID uint64) ([]Message, error) {
-	if _, err := s.repository.GetSession(ctx, sessionID); err != nil {
+func (s *Service) ListMessages(ctx context.Context, userID, sessionID uint64) ([]Message, error) {
+	if _, err := s.repository.GetSession(ctx, userID, sessionID); err != nil {
 		return nil, fmt.Errorf("get session before listing messages: %w", err)
 	}
-	messages, err := s.repository.ListMessages(ctx, sessionID)
+	messages, err := s.repository.ListMessages(ctx, userID, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("list messages: %w", err)
 	}
@@ -153,14 +159,16 @@ func (s *Service) ListMessages(ctx context.Context, sessionID uint64) ([]Message
 
 func (s *Service) PrepareStream(
 	ctx context.Context,
+	userID uint64,
 	sessionID uint64,
 	question string,
 ) (PreparedStream, error) {
-	return s.PrepareStreamWithOptions(ctx, sessionID, question, StreamOptions{})
+	return s.PrepareStreamWithOptions(ctx, userID, sessionID, question, StreamOptions{})
 }
 
 func (s *Service) PrepareStreamWithOptions(
 	ctx context.Context,
+	userID uint64,
 	sessionID uint64,
 	question string,
 	options StreamOptions,
@@ -181,7 +189,7 @@ func (s *Service) PrepareStreamWithOptions(
 		}
 	}()
 
-	session, err := s.repository.GetSession(ctx, sessionID)
+	session, err := s.repository.GetSession(ctx, userID, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("get session before generation: %w", err)
 	}
@@ -197,7 +205,7 @@ func (s *Service) PrepareStreamWithOptions(
 			return nil, ErrRAGUnavailable
 		}
 		retrievalStarted := time.Now()
-		groundingResult, err = s.grounder.Ground(ctx, question)
+		groundingResult, err = s.grounder.Ground(ctx, userID, question)
 		retrievalDuration := time.Since(retrievalStarted)
 		if errors.Is(err, grounding.ErrInputTooLarge) {
 			return nil, ErrQuestionTooLarge
@@ -248,6 +256,7 @@ func (s *Service) PrepareStreamWithOptions(
 
 	userMessage, assistantMessage, contextVersion, err := s.repository.CreateTurn(
 		ctx,
+		userID,
 		sessionID,
 		question,
 		s.model,
@@ -275,6 +284,7 @@ func (s *Service) PrepareStreamWithOptions(
 			UseRAG:             options.UseRAG,
 			Model:              s.model,
 		},
+		userID:  userID,
 		release: release,
 	}, nil
 }
@@ -291,7 +301,7 @@ func (s *Service) loadContext(ctx context.Context, session Session) ([]llm.Messa
 		return append([]llm.Message(nil), snapshot.Messages...), nil
 	}
 
-	history, err := s.repository.ListMessages(ctx, session.ID)
+	history, err := s.repository.ListMessages(ctx, session.UserID, session.ID)
 	if err != nil {
 		return nil, fmt.Errorf("load session history from MySQL: %w", err)
 	}
@@ -348,6 +358,7 @@ func completedHistoryMessages(history []Message) ([]llm.Message, error) {
 }
 
 type generation struct {
+	userID           uint64
 	repository       Repository
 	provider         llm.Provider
 	providerMessages []llm.Message
@@ -502,6 +513,7 @@ func (g *generation) finalize(ctx context.Context, content string, status Messag
 	defer cancel()
 	return g.repository.FinalizeAssistant(
 		persistCtx,
+		g.userID,
 		g.metadata.AssistantMessageID,
 		content,
 		status,

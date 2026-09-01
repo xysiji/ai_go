@@ -23,6 +23,7 @@ const (
 )
 
 type Document struct {
+	UserID             uint64         `json:"-"`
 	ID                 string         `json:"id"`
 	OriginalFilename   string         `json:"original_filename"`
 	StoragePath        string         `json:"-"`
@@ -43,9 +44,10 @@ type Document struct {
 
 type Repository interface {
 	UpsertProcessing(ctx context.Context, document Document) (Document, error)
-	MarkReady(ctx context.Context, documentID string, chunkCount int) error
-	MarkFailed(ctx context.Context, documentID, errorMessage string) error
-	Get(ctx context.Context, documentID string) (Document, error)
-	List(ctx context.Context) ([]Document, error)
-	Delete(ctx context.Context, documentID string) error
+	MarkReady(ctx context.Context, userID uint64, documentID string, chunkCount int) error
+	MarkFailed(ctx context.Context, userID uint64, documentID, errorMessage string) error
+	Get(ctx context.Context, userID uint64, documentID string) (Document, error)
+	List(ctx context.Context, userID uint64) ([]Document, error)
+	Delete(ctx context.Context, userID uint64, documentID string) error
+	CountByStoragePath(ctx context.Context, storagePath string) (int64, error)
 }

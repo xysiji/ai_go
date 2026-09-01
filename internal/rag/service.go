@@ -33,11 +33,11 @@ func NewService(
 	return &Service{retriever: retriever, prompts: prompts, estimator: estimator, config: config}, nil
 }
 
-func (s *Service) Ground(ctx context.Context, question string) (grounding.Result, error) {
+func (s *Service) Ground(ctx context.Context, userID uint64, question string) (grounding.Result, error) {
 	if strings.TrimSpace(question) == "" {
 		return grounding.Result{}, ErrQuestionMissing
 	}
-	sources, err := s.retriever.Retrieve(ctx, question)
+	sources, err := s.retriever.Retrieve(ctx, userID, question)
 	if err != nil {
 		return grounding.Result{}, err
 	}

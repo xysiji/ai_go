@@ -22,9 +22,9 @@ const multipartOverheadAllowance int64 = 1 << 20
 var documentIDPattern = regexp.MustCompile(`^doc_[0-9a-f]{24}$`)
 
 type DocumentService interface {
-	Ingest(ctx context.Context, filename string, reader io.Reader) (knowledge.Document, error)
-	List(ctx context.Context) ([]knowledge.Document, error)
-	Delete(ctx context.Context, documentID string) error
+	Ingest(ctx context.Context, userID uint64, filename string, reader io.Reader) (knowledge.Document, error)
+	List(ctx context.Context, userID uint64) ([]knowledge.Document, error)
+	Delete(ctx context.Context, userID uint64, documentID string) error
 }
 
 type DocumentHandler struct {
@@ -40,10 +40,10 @@ func NewDocumentHandler(service DocumentService, logger *slog.Logger, maxFileByt
 	return &DocumentHandler{service: service, logger: logger, maxFileBytes: maxFileBytes}, nil
 }
 
-func RegisterDocumentRoutes(router *gin.Engine, handler *DocumentHandler) {
-	router.GET("/api/v1/documents", handler.List)
-	router.POST("/api/v1/documents", handler.Create)
-	router.DELETE("/api/v1/documents/:id", handler.Delete)
+func RegisterDocumentRoutes(router gin.IRoutes, handler *DocumentHandler) {
+	router.GET("/documents", handler.List)
+	router.POST("/documents", handler.Create)
+	router.DELETE("/documents/:id", handler.Delete)
 }
 
 type documentListData struct {
@@ -51,6 +51,10 @@ type documentListData struct {
 }
 
 func (h *DocumentHandler) Create(c *gin.Context) {
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(
 		c.Writer,
 		c.Request.Body,
@@ -73,7 +77,7 @@ func (h *DocumentHandler) Create(c *gin.Context) {
 	}
 	defer file.Close()
 
-	created, err := h.service.Ingest(c.Request.Context(), fileHeader.Filename, file)
+	created, err := h.service.Ingest(c.Request.Context(), principal.UserID, fileHeader.Filename, file)
 	if err != nil {
 		h.writeServiceError(c, err, "ingest_document_failed")
 		return
@@ -82,7 +86,11 @@ func (h *DocumentHandler) Create(c *gin.Context) {
 }
 
 func (h *DocumentHandler) List(c *gin.Context) {
-	documents, err := h.service.List(c.Request.Context())
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
+	documents, err := h.service.List(c.Request.Context(), principal.UserID)
 	if err != nil {
 		h.writeServiceError(c, err, "list_documents_failed")
 		return
@@ -91,12 +99,16 @@ func (h *DocumentHandler) List(c *gin.Context) {
 }
 
 func (h *DocumentHandler) Delete(c *gin.Context) {
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
 	documentID := strings.TrimSpace(c.Param("id"))
 	if !documentIDPattern.MatchString(documentID) {
 		writeError(c, http.StatusBadRequest, "INVALID_DOCUMENT_ID", "document id is invalid")
 		return
 	}
-	if err := h.service.Delete(c.Request.Context(), documentID); err != nil {
+	if err := h.service.Delete(c.Request.Context(), principal.UserID, documentID); err != nil {
 		h.writeServiceError(c, err, "delete_document_failed")
 		return
 	}

@@ -12,6 +12,7 @@ const (
 	defaultHTTPHost           = "127.0.0.1"
 	defaultLogLevel           = "info"
 	defaultShutdownTimeout    = 5 * time.Second
+	defaultAuthTokenTTL       = 24 * time.Hour
 	defaultLLMProvider        = "fake"
 	defaultLLMBaseURL         = "https://api.deepseek.com"
 	defaultLLMModel           = "deepseek-v4-flash"
@@ -74,6 +75,14 @@ type LLMConfig struct {
 	Model     string
 	Timeout   time.Duration
 	MaxTokens int
+}
+
+type AuthConfig struct {
+	JWTSecret         string
+	Issuer            string
+	TokenTTL          time.Duration
+	BootstrapUsername string
+	BootstrapPassword string
 }
 
 type MySQLConfig struct {
@@ -145,6 +154,7 @@ type Config struct {
 	HTTPPort        int
 	LogLevel        string
 	ShutdownTimeout time.Duration
+	Auth            AuthConfig
 	LLM             LLMConfig
 	MySQL           MySQLConfig
 	Context         ContextConfig
@@ -188,6 +198,10 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("SHUTDOWN_TIMEOUT must be a positive duration")
 	}
 
+	authConfig, err := loadAuthConfig(appName)
+	if err != nil {
+		return Config{}, err
+	}
 	llmConfig, err := loadLLMConfig()
 	if err != nil {
 		return Config{}, err
@@ -227,6 +241,7 @@ func Load() (Config, error) {
 		HTTPPort:        port,
 		LogLevel:        logLevel,
 		ShutdownTimeout: shutdownTimeout,
+		Auth:            authConfig,
 		LLM:             llmConfig,
 		MySQL:           mySQLConfig,
 		Context:         contextConfig,
@@ -235,6 +250,46 @@ func Load() (Config, error) {
 		Embedding:       embeddingConfig,
 		Vector:          vectorConfig,
 		RAG:             ragConfig,
+	}, nil
+}
+
+// LoadMySQLConfig reads only the database settings required by the migration
+// command. It deliberately does not require JWT or model credentials.
+func LoadMySQLConfig() (MySQLConfig, error) {
+	return loadMySQLConfig()
+}
+
+func loadAuthConfig(appName string) (AuthConfig, error) {
+	secret, err := required("AUTH_JWT_SECRET")
+	if err != nil {
+		return AuthConfig{}, err
+	}
+	if len([]byte(secret)) < 32 {
+		return AuthConfig{}, fmt.Errorf("AUTH_JWT_SECRET must be at least 32 bytes")
+	}
+	issuer := optional("AUTH_JWT_ISSUER", appName)
+	if strings.TrimSpace(issuer) == "" {
+		return AuthConfig{}, fmt.Errorf("AUTH_JWT_ISSUER must not be empty")
+	}
+	ttlText := optional("AUTH_TOKEN_TTL", defaultAuthTokenTTL.String())
+	ttl, err := time.ParseDuration(ttlText)
+	if err != nil || ttl <= 0 {
+		return AuthConfig{}, fmt.Errorf("AUTH_TOKEN_TTL must be a positive duration")
+	}
+	bootstrapUsername := strings.TrimSpace(os.Getenv("AUTH_BOOTSTRAP_USERNAME"))
+	bootstrapPassword := os.Getenv("AUTH_BOOTSTRAP_PASSWORD")
+	if (bootstrapUsername == "") != (bootstrapPassword == "") {
+		return AuthConfig{}, fmt.Errorf("AUTH_BOOTSTRAP_USERNAME and AUTH_BOOTSTRAP_PASSWORD must be configured together")
+	}
+	if bootstrapPassword != "" {
+		length := len([]byte(bootstrapPassword))
+		if length < 10 || length > 72 {
+			return AuthConfig{}, fmt.Errorf("AUTH_BOOTSTRAP_PASSWORD must be 10-72 bytes")
+		}
+	}
+	return AuthConfig{
+		JWTSecret: secret, Issuer: issuer, TokenTTL: ttl,
+		BootstrapUsername: bootstrapUsername, BootstrapPassword: bootstrapPassword,
 	}, nil
 }
 

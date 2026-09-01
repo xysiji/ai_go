@@ -1,0 +1,12 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+docs
+uploads
+bin
+dist
+coverage.out
+*.log
+**/*_test.go

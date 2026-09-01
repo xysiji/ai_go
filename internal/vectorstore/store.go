@@ -14,6 +14,7 @@ var (
 )
 
 type ChunkMetadata struct {
+	UserID       uint64 `json:"user_id"`
 	ChunkID      string `json:"chunk_id"`
 	DocumentID   string `json:"document_id"`
 	Ordinal      int    `json:"ordinal"`
@@ -40,15 +41,15 @@ type SearchResult struct {
 
 type Store interface {
 	CreateIndex(ctx context.Context) error
-	UpsertChunks(ctx context.Context, documentID string, records []Record) error
-	Search(ctx context.Context, vector []float32, topK int) ([]SearchResult, error)
-	DeleteDocument(ctx context.Context, documentID string) error
+	UpsertChunks(ctx context.Context, userID uint64, documentID string, records []Record) error
+	Search(ctx context.Context, userID uint64, vector []float32, topK int) ([]SearchResult, error)
+	DeleteDocument(ctx context.Context, userID uint64, documentID string) error
 }
 
 // Searcher is the read side used by the Retriever. Listing a document's
 // chunks allows the Retriever to expand a hit with adjacent context without
 // exposing Redis details to the RAG layer.
 type Searcher interface {
-	Search(ctx context.Context, vector []float32, topK int) ([]SearchResult, error)
-	ListDocumentChunks(ctx context.Context, documentID string) ([]ChunkMetadata, error)
+	Search(ctx context.Context, userID uint64, vector []float32, topK int) ([]SearchResult, error)
+	ListDocumentChunks(ctx context.Context, userID uint64, documentID string) ([]ChunkMetadata, error)
 }

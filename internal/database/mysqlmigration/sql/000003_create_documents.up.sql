@@ -1,0 +1,22 @@
+CREATE TABLE IF NOT EXISTS knowledge_documents (
+    id VARCHAR(32) NOT NULL,
+    original_filename VARCHAR(255) NOT NULL,
+    storage_path VARCHAR(512) NOT NULL,
+    format VARCHAR(16) NOT NULL,
+    content_hash CHAR(64) NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    error_message TEXT NOT NULL,
+    chunk_count BIGINT NOT NULL DEFAULT 0,
+    chunk_version VARCHAR(32) NOT NULL,
+    chunk_size BIGINT NOT NULL,
+    chunk_overlap BIGINT NOT NULL,
+    embedding_model VARCHAR(128) NOT NULL,
+    embedding_dimension BIGINT NOT NULL,
+    vector_index_version VARCHAR(32) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (id),
+    KEY idx_knowledge_documents_content_hash (content_hash),
+    KEY idx_knowledge_documents_status (status),
+    KEY idx_knowledge_documents_updated_at (updated_at)
+) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

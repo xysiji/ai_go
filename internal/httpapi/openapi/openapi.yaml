@@ -1,0 +1,354 @@
+openapi: 3.1.0
+info:
+  title: ai_go API
+  version: 1.0.0
+  description: Authenticated conversation, document ingestion, and RAG streaming API.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /healthz:
+    get:
+      tags: [Operations]
+      summary: Process liveness
+      responses:
+        "200":
+          description: Process is alive
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+  /readyz:
+    get:
+      tags: [Operations]
+      summary: Dependency readiness
+      responses:
+        "200":
+          description: MySQL, Redis, and the vector index are ready
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Readiness"}
+        "503":
+          description: At least one dependency is unavailable
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Readiness"}
+  /api/v1/auth/register:
+    post:
+      tags: [Authentication]
+      summary: Register a user and issue an access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AuthRequest"}
+      responses:
+        "201":
+          description: Registered
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AuthResponse"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "409": {$ref: "#/components/responses/Conflict"}
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      summary: Log in and issue an access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/AuthRequest"}
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AuthResponse"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/sessions:
+    get:
+      tags: [Sessions]
+      summary: List the authenticated user's sessions
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Session list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: {$ref: "#/components/schemas/Session"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [Sessions]
+      summary: Create a session
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string, maxLength: 200}
+      responses:
+        "201":
+          description: Created session
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Session"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+  /api/v1/sessions/{id}/messages:
+    get:
+      tags: [Sessions]
+      summary: List messages in a session
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: "#/components/parameters/SessionID"}
+      responses:
+        "200":
+          description: Message history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages]
+                properties:
+                  messages:
+                    type: array
+                    items: {$ref: "#/components/schemas/Message"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+  /api/v1/sessions/{id}/stream:
+    post:
+      tags: [Sessions]
+      summary: Stream a chat or RAG response using Server-Sent Events
+      description: Events are emitted in `meta`, optional `sources`, one or more `delta`, then `done` order. A terminal `error` event can replace `done` after streaming starts.
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: "#/components/parameters/SessionID"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question: {type: string}
+                use_rag: {type: boolean, default: false}
+      responses:
+        "200":
+          description: SSE stream
+          headers:
+            X-Accel-Buffering:
+              schema: {type: string, const: "no"}
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |-
+                event: meta
+                data: {"provider":"fake","model":"fake","session_id":1,"user_message_id":2,"assistant_message_id":3,"use_rag":false}
+
+                event: delta
+                data: {"content":"hello"}
+
+                event: done
+                data: {"finish_reason":"stop","message_id":3,"cited_source_ids":[]}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /api/v1/documents:
+    get:
+      tags: [Documents]
+      summary: List indexed documents
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Document list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [documents]
+                properties:
+                  documents:
+                    type: array
+                    items: {$ref: "#/components/schemas/Document"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+    post:
+      tags: [Documents]
+      summary: Upload and synchronously index a UTF-8 text or Markdown document
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: {type: string, format: binary}
+      responses:
+        "201":
+          description: Indexed document
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Document"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "413":
+          description: Upload too large
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "415":
+          description: Unsupported file type
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+  /api/v1/documents/{id}:
+    delete:
+      tags: [Documents]
+      summary: Delete document metadata, vectors, and the unreferenced local file
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, pattern: '^doc_[0-9a-f]{24}$'}
+      responses:
+        "204": {description: Deleted}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    SessionID:
+      name: id
+      in: path
+      required: true
+      schema: {type: integer, format: int64, minimum: 1}
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    Unauthorized:
+      description: Missing, invalid, or expired bearer token
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    NotFound:
+      description: Resource not found or owned by another user
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    Conflict:
+      description: Resource or generation conflict
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    Unavailable:
+      description: Dependency temporarily unavailable
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+  schemas:
+    Health:
+      type: object
+      required: [status, service]
+      properties:
+        status: {type: string, const: ok}
+        service: {type: string}
+    Readiness:
+      type: object
+      required: [status, service, checks]
+      properties:
+        status: {type: string, enum: [ready, not_ready]}
+        service: {type: string}
+        checks:
+          type: object
+          additionalProperties: {type: string, enum: [ok, unavailable]}
+    AuthRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: {type: string, pattern: '^[a-z0-9][a-z0-9._-]{1,30}[a-z0-9]$'}
+        password: {type: string, minLength: 10, maxLength: 72, writeOnly: true}
+    AuthResponse:
+      type: object
+      required: [access_token, token_type, expires_at, user]
+      properties:
+        access_token: {type: string}
+        token_type: {type: string, const: Bearer}
+        expires_at: {type: string, format: date-time}
+        user:
+          type: object
+          required: [id, username]
+          properties:
+            id: {type: integer, format: int64}
+            username: {type: string}
+    Session:
+      type: object
+      required: [id, title, created_at, updated_at]
+      properties:
+        id: {type: integer, format: int64}
+        title: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    Message:
+      type: object
+      required: [id, session_id, role, content, status, model, created_at, updated_at]
+      properties:
+        id: {type: integer, format: int64}
+        session_id: {type: integer, format: int64}
+        role: {type: string, enum: [user, assistant]}
+        content: {type: string}
+        status: {type: string, enum: [pending, completed, failed, cancelled]}
+        model: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    Document:
+      type: object
+      required: [id, original_filename, format, content_hash, status, chunk_count, chunk_version, chunk_size, chunk_overlap, embedding_model, embedding_dimension, vector_index_version, created_at, updated_at]
+      properties:
+        id: {type: string}
+        original_filename: {type: string}
+        format: {type: string, enum: [text, markdown]}
+        content_hash: {type: string}
+        status: {type: string, enum: [processing, ready, failed]}
+        error_message: {type: string}
+        chunk_count: {type: integer}
+        chunk_version: {type: string}
+        chunk_size: {type: integer}
+        chunk_overlap: {type: integer}
+        embedding_model: {type: string}
+        embedding_dimension: {type: integer}
+        vector_index_version: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}

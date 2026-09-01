@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"ai_go/internal/database"
+	"ai_go/internal/database/mysqlmigration"
 	"ai_go/internal/knowledge"
 )
 
@@ -18,24 +20,27 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	db, sqlDB, err := database.OpenMySQL(ctx, database.MySQLConfig{
-		Host: "127.0.0.1", Port: 3306, Database: "ai_go", User: "ai_go",
+	databaseConfig := database.MySQLConfig{
+		Host: mysqlEnv("MYSQL_HOST", "127.0.0.1"), Port: mysqlPort(t),
+		Database: mysqlEnv("MYSQL_DATABASE", "ai_go"), User: mysqlEnv("MYSQL_USER", "ai_go"),
 		Password: mysqlPassword(), ConnectTimeout: 5 * time.Second,
 		MaxOpenConns: 2, MaxIdleConns: 1, ConnMaxLifetime: time.Minute,
-	})
+	}
+	if err := mysqlmigration.Up(ctx, databaseConfig); err != nil {
+		t.Fatalf("mysqlmigration.Up() error = %v", err)
+	}
+	db, sqlDB, err := database.OpenMySQL(ctx, databaseConfig)
 	if err != nil {
 		t.Fatalf("OpenMySQL() error = %v", err)
 	}
 	defer sqlDB.Close()
-	if err := Migrate(ctx, db); err != nil {
-		t.Fatalf("Migrate() error = %v", err)
-	}
 	repository, _ := New(db)
+	const userID uint64 = 2001
 	id := fmt.Sprintf("doc_%d", time.Now().UnixNano())
 	defer db.Exec("DELETE FROM knowledge_documents WHERE id = ?", id)
 
 	document := knowledge.Document{
-		ID: id, OriginalFilename: "roadmap.md", StoragePath: "hash.md", Format: "markdown",
+		UserID: userID, ID: id, OriginalFilename: "roadmap.md", StoragePath: "hash.md", Format: "markdown",
 		ContentHash: fmt.Sprintf("%064d", 1), ChunkVersion: "v1", ChunkSize: 800, ChunkOverlap: 120,
 		EmbeddingModel: "fake", EmbeddingDimension: 128, VectorIndexVersion: "v1",
 	}
@@ -43,35 +48,41 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 	if err != nil || created.Status != knowledge.StatusProcessing {
 		t.Fatalf("UpsertProcessing() = %+v, %v", created, err)
 	}
-	if err := repository.MarkReady(ctx, id, 3); err != nil {
+	if err := repository.MarkReady(ctx, userID, id, 3); err != nil {
 		t.Fatalf("MarkReady() error = %v", err)
 	}
-	ready, err := repository.Get(ctx, id)
+	ready, err := repository.Get(ctx, userID, id)
 	if err != nil || ready.Status != knowledge.StatusReady || ready.ChunkCount != 3 {
 		t.Fatalf("Get() ready = %+v, %v", ready, err)
 	}
-	if err := repository.MarkFailed(ctx, id, "late failure"); !errors.Is(err, knowledge.ErrStateConflict) {
+	if err := repository.MarkFailed(ctx, userID, id, "late failure"); !errors.Is(err, knowledge.ErrStateConflict) {
 		t.Fatalf("MarkFailed() after ready error = %v", err)
 	}
 
 	if _, err := repository.UpsertProcessing(ctx, document); err != nil {
 		t.Fatalf("second UpsertProcessing() error = %v", err)
 	}
-	if err := repository.MarkFailed(ctx, id, "embedding unavailable"); err != nil {
+	if err := repository.MarkFailed(ctx, userID, id, "embedding unavailable"); err != nil {
 		t.Fatalf("MarkFailed() error = %v", err)
 	}
-	failed, _ := repository.Get(ctx, id)
+	failed, _ := repository.Get(ctx, userID, id)
 	if failed.Status != knowledge.StatusFailed || failed.ErrorMessage != "embedding unavailable" {
 		t.Fatalf("failed document = %+v", failed)
 	}
-	listed, err := repository.List(ctx)
+	listed, err := repository.List(ctx, userID)
 	if err != nil || len(listed) == 0 {
 		t.Fatalf("List() = %d, %v", len(listed), err)
 	}
-	if err := repository.Delete(ctx, id); err != nil {
+	if _, err := repository.Get(ctx, userID+1, id); !errors.Is(err, knowledge.ErrDocumentNotFound) {
+		t.Fatalf("cross-user Get() error = %v, want ErrDocumentNotFound", err)
+	}
+	if err := repository.Delete(ctx, userID+1, id); !errors.Is(err, knowledge.ErrDocumentNotFound) {
+		t.Fatalf("cross-user Delete() error = %v, want ErrDocumentNotFound", err)
+	}
+	if err := repository.Delete(ctx, userID, id); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
-	if _, err := repository.Get(ctx, id); !errors.Is(err, knowledge.ErrDocumentNotFound) {
+	if _, err := repository.Get(ctx, userID, id); !errors.Is(err, knowledge.ErrDocumentNotFound) {
 		t.Fatalf("Get() deleted error = %v", err)
 	}
 }
@@ -81,4 +92,20 @@ func mysqlPassword() string {
 		return value
 	}
 	return "ai_go_dev_password"
+}
+
+func mysqlEnv(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func mysqlPort(t *testing.T) int {
+	t.Helper()
+	port, err := strconv.Atoi(mysqlEnv("MYSQL_PORT", "3306"))
+	if err != nil || port < 1 || port > 65535 {
+		t.Fatalf("MYSQL_PORT is invalid: %v", err)
+	}
+	return port
 }

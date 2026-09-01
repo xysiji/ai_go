@@ -107,13 +107,42 @@ func (s *Store) CreateIndex(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) UpsertChunks(ctx context.Context, documentID string, records []vectorstore.Record) error {
-	if strings.TrimSpace(documentID) == "" || len(records) == 0 {
+// Check verifies that Redis is reachable and that the configured manifest and
+// any existing vector set still match this process.
+func (s *Store) Check(ctx context.Context) error {
+	operationCtx, cancel := context.WithTimeout(ctx, s.operationTimeout)
+	defer cancel()
+	stored, err := s.client.HGetAll(operationCtx, s.manifestKey).Result()
+	if err != nil {
+		return fmt.Errorf("read vector index manifest: %w", err)
+	}
+	if len(stored) == 0 || !sameManifest(stored, s.manifest) {
+		return vectorstore.ErrManifestConflict
+	}
+	exists, err := s.client.Exists(operationCtx, s.vectorKey).Result()
+	if err != nil {
+		return fmt.Errorf("check vector set: %w", err)
+	}
+	if exists == 0 {
+		return nil
+	}
+	dimension, err := s.client.VDim(operationCtx, s.vectorKey).Result()
+	if err != nil {
+		return fmt.Errorf("read vector set dimension: %w", err)
+	}
+	if dimension != int64(s.dimension) {
+		return vectorstore.ErrManifestConflict
+	}
+	return nil
+}
+
+func (s *Store) UpsertChunks(ctx context.Context, userID uint64, documentID string, records []vectorstore.Record) error {
+	if userID == 0 || strings.TrimSpace(documentID) == "" || len(records) == 0 {
 		return vectorstore.ErrInvalidRecord
 	}
 	seen := make(map[string]struct{}, len(records))
 	for _, record := range records {
-		if record.Metadata.DocumentID != documentID || strings.TrimSpace(record.Metadata.ChunkID) == "" ||
+		if record.Metadata.UserID != userID || record.Metadata.DocumentID != documentID || strings.TrimSpace(record.Metadata.ChunkID) == "" ||
 			strings.TrimSpace(record.Metadata.Content) == "" || record.Metadata.EndRune < record.Metadata.StartRune {
 			return vectorstore.ErrInvalidRecord
 		}
@@ -131,7 +160,7 @@ func (s *Store) UpsertChunks(ctx context.Context, documentID string, records []v
 
 	operationCtx, cancel := context.WithTimeout(ctx, s.operationTimeout)
 	defer cancel()
-	associationKey := s.documentPrefix + documentID
+	associationKey := s.documentAssociationKey(userID, documentID)
 	oldIDs, err := s.client.SMembers(operationCtx, associationKey).Result()
 	if err != nil {
 		return fmt.Errorf("read document vector members: %w", err)
@@ -181,8 +210,8 @@ func (s *Store) UpsertChunks(ctx context.Context, documentID string, records []v
 	return nil
 }
 
-func (s *Store) Search(ctx context.Context, vector []float32, topK int) ([]vectorstore.SearchResult, error) {
-	if len(vector) != s.dimension {
+func (s *Store) Search(ctx context.Context, userID uint64, vector []float32, topK int) ([]vectorstore.SearchResult, error) {
+	if userID == 0 || len(vector) != s.dimension {
 		return nil, vectorstore.ErrInvalidVector
 	}
 	if topK <= 0 {
@@ -201,7 +230,10 @@ func (s *Store) Search(ctx context.Context, vector []float32, topK int) ([]vecto
 		operationCtx,
 		s.vectorKey,
 		&redis.VectorFP32{Val: encodeFP32(vector)},
-		&redis.VSimArgs{Count: int64(topK), Truth: s.exactSearch},
+		&redis.VSimArgs{
+			Count: int64(topK), Truth: s.exactSearch,
+			Filter: fmt.Sprintf(".user_id == %d", userID),
+		},
 	).Result()
 	if err != nil {
 		return nil, fmt.Errorf("search vector set: %w", err)
@@ -215,7 +247,7 @@ func (s *Store) Search(ctx context.Context, vector []float32, topK int) ([]vecto
 		if err := json.Unmarshal([]byte(*value.Attribs), &metadata); err != nil {
 			return nil, fmt.Errorf("decode search result %q metadata: %w", value.Name, err)
 		}
-		if metadata.ChunkID != value.Name {
+		if metadata.UserID != userID || metadata.ChunkID != value.Name {
 			return nil, fmt.Errorf("search result metadata mismatch for %q", value.Name)
 		}
 		// Redis Vector Set reports cosine similarity normalized to [0, 1].
@@ -232,13 +264,23 @@ func (s *Store) Search(ctx context.Context, vector []float32, topK int) ([]vecto
 	return results, nil
 }
 
-func (s *Store) ListDocumentChunks(ctx context.Context, documentID string) ([]vectorstore.ChunkMetadata, error) {
-	if strings.TrimSpace(documentID) == "" {
+func (s *Store) ListDocumentChunks(ctx context.Context, userID uint64, documentID string) ([]vectorstore.ChunkMetadata, error) {
+	return s.listDocumentChunks(ctx, userID, documentID, s.documentAssociationKey(userID, documentID), false)
+}
+
+func (s *Store) listDocumentChunks(
+	ctx context.Context,
+	userID uint64,
+	documentID string,
+	associationKey string,
+	allowLegacyOwner bool,
+) ([]vectorstore.ChunkMetadata, error) {
+	if userID == 0 || strings.TrimSpace(documentID) == "" {
 		return nil, vectorstore.ErrInvalidRecord
 	}
 	operationCtx, cancel := context.WithTimeout(ctx, s.operationTimeout)
 	defer cancel()
-	chunkIDs, err := s.client.SMembers(operationCtx, s.documentPrefix+documentID).Result()
+	chunkIDs, err := s.client.SMembers(operationCtx, associationKey).Result()
 	if err != nil {
 		return nil, fmt.Errorf("read document vector members: %w", err)
 	}
@@ -263,7 +305,8 @@ func (s *Store) ListDocumentChunks(ctx context.Context, documentID string) ([]ve
 		if err := json.Unmarshal([]byte(value), &metadata); err != nil {
 			return nil, fmt.Errorf("decode chunk %q metadata: %w", chunkIDs[index], err)
 		}
-		if metadata.ChunkID != chunkIDs[index] || metadata.DocumentID != documentID {
+		ownerMatches := metadata.UserID == userID || (allowLegacyOwner && metadata.UserID == 0)
+		if !ownerMatches || metadata.ChunkID != chunkIDs[index] || metadata.DocumentID != documentID {
 			return nil, fmt.Errorf("document chunk metadata mismatch for %q", chunkIDs[index])
 		}
 		chunks = append(chunks, metadata)
@@ -277,29 +320,43 @@ func (s *Store) ListDocumentChunks(ctx context.Context, documentID string) ([]ve
 	return chunks, nil
 }
 
-func (s *Store) DeleteDocument(ctx context.Context, documentID string) error {
-	if strings.TrimSpace(documentID) == "" {
+func (s *Store) DeleteDocument(ctx context.Context, userID uint64, documentID string) error {
+	if userID == 0 || strings.TrimSpace(documentID) == "" {
 		return vectorstore.ErrInvalidRecord
+	}
+	associationKey := s.documentAssociationKey(userID, documentID)
+	chunks, err := s.listDocumentChunks(ctx, userID, documentID, associationKey, false)
+	if err != nil {
+		return err
+	}
+	if len(chunks) == 0 {
+		// Pre-authentication vectors used an unscoped association key and have
+		// no user_id metadata. The knowledge service authorizes the document in
+		// MySQL before cleanup, while retrieval never reads this fallback.
+		associationKey = s.documentPrefix + documentID
+		chunks, err = s.listDocumentChunks(ctx, userID, documentID, associationKey, true)
+		if err != nil {
+			return err
+		}
 	}
 	operationCtx, cancel := context.WithTimeout(ctx, s.operationTimeout)
 	defer cancel()
-	associationKey := s.documentPrefix + documentID
-	chunkIDs, err := s.client.SMembers(operationCtx, associationKey).Result()
-	if err != nil {
-		return fmt.Errorf("read document vector members: %w", err)
-	}
-	if len(chunkIDs) == 0 {
+	if len(chunks) == 0 {
 		return nil
 	}
 	pipeline := s.client.TxPipeline()
-	for _, chunkID := range chunkIDs {
-		pipeline.VRem(operationCtx, s.vectorKey, chunkID)
+	for _, chunk := range chunks {
+		pipeline.VRem(operationCtx, s.vectorKey, chunk.ChunkID)
 	}
 	pipeline.Del(operationCtx, associationKey)
 	if _, err := pipeline.Exec(operationCtx); err != nil {
 		return fmt.Errorf("delete document vectors: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) documentAssociationKey(userID uint64, documentID string) string {
+	return fmt.Sprintf("%s%d:%s", s.documentPrefix, userID, documentID)
 }
 
 func (s *Store) cleanupNewVectors(added []string, oldSet map[string]struct{}) {

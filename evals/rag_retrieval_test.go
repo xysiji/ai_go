@@ -93,7 +93,7 @@ func runRetrievalBaseline(
 
 	for _, testCase := range evaluations.Cases {
 		t.Run(testCase.ID, func(t *testing.T) {
-			sources, err := retriever.Retrieve(ctx, testCase.Question)
+			sources, err := retriever.Retrieve(ctx, 1, testCase.Question)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,7 +166,7 @@ func newMemoryVectorSearcher(chunks []document.Chunk, vectors [][]float32) *memo
 	store := &memoryVectorSearcher{values: make([]memoryVector, 0, len(chunks)), byDoc: make(map[string][]vectorstore.ChunkMetadata)}
 	for index, chunk := range chunks {
 		metadata := vectorstore.ChunkMetadata{
-			ChunkID: chunk.ID, DocumentID: chunk.DocumentID, Ordinal: chunk.Ordinal,
+			UserID: 1, ChunkID: chunk.ID, DocumentID: chunk.DocumentID, Ordinal: chunk.Ordinal,
 			Content: chunk.Content, ContentHash: chunk.ContentHash, Source: chunk.Source,
 			Filename: chunk.Filename, Heading: chunk.Heading, StartRune: chunk.StartRune,
 			EndRune: chunk.EndRune, ChunkVersion: chunk.ChunkVersion,
@@ -177,7 +177,7 @@ func newMemoryVectorSearcher(chunks []document.Chunk, vectors [][]float32) *memo
 	return store
 }
 
-func (s *memoryVectorSearcher) Search(_ context.Context, query []float32, topK int) ([]vectorstore.SearchResult, error) {
+func (s *memoryVectorSearcher) Search(_ context.Context, _ uint64, query []float32, topK int) ([]vectorstore.SearchResult, error) {
 	results := make([]vectorstore.SearchResult, 0, len(s.values))
 	for _, value := range s.values {
 		results = append(results, vectorstore.SearchResult{Metadata: value.metadata, Score: cosineSimilarity(query, value.vector)})
@@ -189,7 +189,7 @@ func (s *memoryVectorSearcher) Search(_ context.Context, query []float32, topK i
 	return results, nil
 }
 
-func (s *memoryVectorSearcher) ListDocumentChunks(_ context.Context, documentID string) ([]vectorstore.ChunkMetadata, error) {
+func (s *memoryVectorSearcher) ListDocumentChunks(_ context.Context, _ uint64, documentID string) ([]vectorstore.ChunkMetadata, error) {
 	return append([]vectorstore.ChunkMetadata(nil), s.byDoc[documentID]...), nil
 }
 

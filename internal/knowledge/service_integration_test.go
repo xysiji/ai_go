@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"ai_go/internal/database"
+	"ai_go/internal/database/mysqlmigration"
 	"ai_go/internal/document"
 	"ai_go/internal/embedding"
 	"ai_go/internal/knowledge"
@@ -27,27 +29,29 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	const userID uint64 = 1001
 
-	db, sqlDB, err := database.OpenMySQL(ctx, database.MySQLConfig{
-		Host: envOr("MYSQL_HOST", "127.0.0.1"), Port: 3306,
+	databaseConfig := database.MySQLConfig{
+		Host: envOr("MYSQL_HOST", "127.0.0.1"), Port: envPort(t, "MYSQL_PORT", 3306),
 		Database: envOr("MYSQL_DATABASE", "ai_go"), User: envOr("MYSQL_USER", "ai_go"),
 		Password: envOr("MYSQL_PASSWORD", "ai_go_dev_password"), ConnectTimeout: 5 * time.Second,
 		MaxOpenConns: 2, MaxIdleConns: 1, ConnMaxLifetime: time.Minute,
-	})
+	}
+	if err := mysqlmigration.Up(ctx, databaseConfig); err != nil {
+		t.Fatalf("mysqlmigration.Up() error = %v", err)
+	}
+	db, sqlDB, err := database.OpenMySQL(ctx, databaseConfig)
 	if err != nil {
 		t.Fatalf("OpenMySQL() error = %v", err)
 	}
 	defer sqlDB.Close()
-	if err := mysqldocument.Migrate(ctx, db); err != nil {
-		t.Fatalf("Migrate() error = %v", err)
-	}
 	repository, err := mysqldocument.New(db)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	redisClient, err := database.NewRedis(database.RedisConfig{
-		Host: envOr("REDIS_HOST", "127.0.0.1"), Port: 6379,
+		Host: envOr("REDIS_HOST", "127.0.0.1"), Port: envPort(t, "REDIS_PORT", 6379),
 		Password: envOr("REDIS_PASSWORD", "ai_go_redis_dev_password"), DB: 0,
 		ConnectTimeout: 3 * time.Second, PoolSize: 2,
 	})
@@ -114,10 +118,10 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 	}
 
 	fixture := filepath.Join("..", "document", "testdata", "standard_project.md")
-	created := ingestFixture(t, ctx, service, fixture)
+	created := ingestFixture(t, ctx, service, userID, fixture)
 	defer func() {
-		_ = vectorStore.DeleteDocument(context.Background(), created.ID)
-		_ = repository.Delete(context.Background(), created.ID)
+		_ = vectorStore.DeleteDocument(context.Background(), userID, created.ID)
+		_ = repository.Delete(context.Background(), userID, created.ID)
 	}()
 	if created.Status != knowledge.StatusReady || created.ChunkCount != 11 {
 		t.Fatalf("created document = %+v, want ready with 11 chunks", created)
@@ -126,7 +130,7 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 		t.Fatalf("original filename = %q", created.OriginalFilename)
 	}
 
-	duplicate := ingestFixture(t, ctx, service, fixture)
+	duplicate := ingestFixture(t, ctx, service, userID, fixture)
 	if duplicate.ID != created.ID || duplicate.ChunkCount != created.ChunkCount || duplicate.Status != knowledge.StatusReady {
 		t.Fatalf("duplicate upload was not idempotent: first=%+v second=%+v", created, duplicate)
 	}
@@ -141,7 +145,7 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources, err := retriever.Retrieve(ctx, "为什么项目不使用 RabbitMQ？")
+	sources, err := retriever.Retrieve(ctx, userID, "为什么项目不使用 RabbitMQ？")
 	if err != nil {
 		t.Fatalf("Retrieve() error = %v", err)
 	}
@@ -157,13 +161,13 @@ func TestDocumentIngestionAndRetrievalAgainstDocker(t *testing.T) {
 		t.Fatalf("RabbitMQ evidence was not retrieved: %+v", sources)
 	}
 
-	if err := service.Delete(ctx, created.ID); err != nil {
+	if err := service.Delete(ctx, userID, created.ID); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
-	if _, err := repository.Get(ctx, created.ID); !errors.Is(err, knowledge.ErrDocumentNotFound) {
+	if _, err := repository.Get(ctx, userID, created.ID); !errors.Is(err, knowledge.ErrDocumentNotFound) {
 		t.Fatalf("Get() after delete error = %v", err)
 	}
-	chunks, err := vectorStore.ListDocumentChunks(ctx, created.ID)
+	chunks, err := vectorStore.ListDocumentChunks(ctx, userID, created.ID)
 	if err != nil || len(chunks) != 0 {
 		t.Fatalf("vector chunks after delete = %+v, %v", chunks, err)
 	}
@@ -190,14 +194,14 @@ func buildIntegrationEmbedder(t *testing.T) embedding.Embedder {
 	return embedder
 }
 
-func ingestFixture(t *testing.T, ctx context.Context, service *knowledge.Service, fixture string) knowledge.Document {
+func ingestFixture(t *testing.T, ctx context.Context, service *knowledge.Service, userID uint64, fixture string) knowledge.Document {
 	t.Helper()
 	file, err := os.Open(fixture)
 	if err != nil {
 		t.Fatalf("open fixture: %v", err)
 	}
 	defer file.Close()
-	created, err := service.Ingest(ctx, filepath.Base(fixture), file)
+	created, err := service.Ingest(ctx, userID, filepath.Base(fixture), file)
 	if err != nil {
 		t.Fatalf("Ingest() error = %v", err)
 	}
@@ -209,4 +213,13 @@ func envOr(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func envPort(t *testing.T, key string, fallback int) int {
+	t.Helper()
+	value, err := strconv.Atoi(envOr(key, strconv.Itoa(fallback)))
+	if err != nil || value < 1 || value > 65535 {
+		t.Fatalf("%s is invalid: %v", key, err)
+	}
+	return value
 }

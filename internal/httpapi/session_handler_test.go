@@ -11,9 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"ai_go/internal/auth"
 	"ai_go/internal/conversation"
 	"ai_go/internal/grounding"
 	"ai_go/internal/llm"
+	"github.com/gin-gonic/gin"
 )
 
 func TestSessionRoutesCreateListAndReadMessages(t *testing.T) {
@@ -90,6 +92,9 @@ func TestSessionStreamReturnsMetadataDeltaAndDone(t *testing.T) {
 	}
 	if service.options.UseRAG {
 		t.Fatal("ordinary stream unexpectedly enabled RAG")
+	}
+	if service.userID != 7 {
+		t.Fatalf("authenticated user forwarded to service = %d, want 7", service.userID)
 	}
 }
 
@@ -200,29 +205,38 @@ type stubSessionService struct {
 	messages   []conversation.Message
 	prepared   conversation.PreparedStream
 	prepareErr error
+	ownerID    uint64
+	userID     uint64
 	sessionID  uint64
 	question   string
 	options    conversation.StreamOptions
 }
 
-func (s *stubSessionService) CreateSession(context.Context, string) (conversation.Session, error) {
+func (s *stubSessionService) CreateSession(_ context.Context, userID uint64, _ string) (conversation.Session, error) {
+	s.userID = userID
 	return s.created, nil
 }
 
-func (s *stubSessionService) ListSessions(context.Context) ([]conversation.Session, error) {
+func (s *stubSessionService) ListSessions(_ context.Context, userID uint64) ([]conversation.Session, error) {
+	s.userID = userID
 	return s.sessions, nil
 }
 
-func (s *stubSessionService) ListMessages(context.Context, uint64) ([]conversation.Message, error) {
+func (s *stubSessionService) ListMessages(_ context.Context, userID, _ uint64) ([]conversation.Message, error) {
+	s.userID = userID
+	if s.ownerID != 0 && s.ownerID != userID {
+		return nil, conversation.ErrSessionNotFound
+	}
 	return s.messages, nil
 }
 
 func (s *stubSessionService) PrepareStreamWithOptions(
 	_ context.Context,
-	sessionID uint64,
+	userID, sessionID uint64,
 	question string,
 	options conversation.StreamOptions,
 ) (conversation.PreparedStream, error) {
+	s.userID = userID
 	s.sessionID = sessionID
 	s.question = question
 	s.options = options
@@ -272,7 +286,12 @@ func newSessionTestRouter(t *testing.T, service SessionService) http.Handler {
 		t.Fatalf("NewSessionHandler() error = %v", err)
 	}
 	router := NewRouter(RouterConfig{ServiceName: "ai_go-test", Logger: logger})
-	RegisterSessionRoutes(router, handler)
+	group := router.Group("/api/v1")
+	group.Use(func(c *gin.Context) {
+		c.Set(authPrincipalContextKey, auth.Principal{UserID: 7, Username: "alice"})
+		c.Next()
+	})
+	RegisterSessionRoutes(group, handler)
 	return router
 }
 

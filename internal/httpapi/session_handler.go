@@ -24,11 +24,12 @@ var (
 )
 
 type SessionService interface {
-	CreateSession(ctx context.Context, title string) (conversation.Session, error)
-	ListSessions(ctx context.Context) ([]conversation.Session, error)
-	ListMessages(ctx context.Context, sessionID uint64) ([]conversation.Message, error)
+	CreateSession(ctx context.Context, userID uint64, title string) (conversation.Session, error)
+	ListSessions(ctx context.Context, userID uint64) ([]conversation.Session, error)
+	ListMessages(ctx context.Context, userID, sessionID uint64) ([]conversation.Message, error)
 	PrepareStreamWithOptions(
 		ctx context.Context,
+		userID uint64,
 		sessionID uint64,
 		question string,
 		options conversation.StreamOptions,
@@ -62,11 +63,11 @@ func NewSessionHandler(
 	}, nil
 }
 
-func RegisterSessionRoutes(router *gin.Engine, handler *SessionHandler) {
-	router.GET("/api/v1/sessions", handler.ListSessions)
-	router.POST("/api/v1/sessions", handler.CreateSession)
-	router.GET("/api/v1/sessions/:id/messages", handler.ListMessages)
-	router.POST("/api/v1/sessions/:id/stream", handler.Stream)
+func RegisterSessionRoutes(router gin.IRoutes, handler *SessionHandler) {
+	router.GET("/sessions", handler.ListSessions)
+	router.POST("/sessions", handler.CreateSession)
+	router.GET("/sessions/:id/messages", handler.ListMessages)
+	router.POST("/sessions/:id/stream", handler.Stream)
 }
 
 type createSessionRequest struct {
@@ -133,12 +134,16 @@ type streamErrorData struct {
 }
 
 func (h *SessionHandler) CreateSession(c *gin.Context) {
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
 	var request createSessionRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "request body must be valid JSON")
 		return
 	}
-	session, err := h.service.CreateSession(c.Request.Context(), request.Title)
+	session, err := h.service.CreateSession(c.Request.Context(), principal.UserID, request.Title)
 	if err != nil {
 		h.writeServiceError(c, err, "create_session_failed")
 		return
@@ -147,7 +152,11 @@ func (h *SessionHandler) CreateSession(c *gin.Context) {
 }
 
 func (h *SessionHandler) ListSessions(c *gin.Context) {
-	sessions, err := h.service.ListSessions(c.Request.Context())
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
+	sessions, err := h.service.ListSessions(c.Request.Context(), principal.UserID)
 	if err != nil {
 		h.writeServiceError(c, err, "list_sessions_failed")
 		return
@@ -160,11 +169,15 @@ func (h *SessionHandler) ListSessions(c *gin.Context) {
 }
 
 func (h *SessionHandler) ListMessages(c *gin.Context) {
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
 	sessionID, ok := parseSessionID(c)
 	if !ok {
 		return
 	}
-	messages, err := h.service.ListMessages(c.Request.Context(), sessionID)
+	messages, err := h.service.ListMessages(c.Request.Context(), principal.UserID, sessionID)
 	if err != nil {
 		h.writeServiceError(c, err, "list_session_messages_failed")
 		return
@@ -179,6 +192,10 @@ func (h *SessionHandler) ListMessages(c *gin.Context) {
 func (h *SessionHandler) Stream(c *gin.Context) {
 	startedAt := time.Now()
 	logger := requestLoggerFromGin(c, h.logger)
+	principal, ok := authenticatedPrincipal(c)
+	if !ok {
+		return
+	}
 	sessionID, ok := parseSessionID(c)
 	if !ok {
 		return
@@ -200,6 +217,7 @@ func (h *SessionHandler) Stream(c *gin.Context) {
 	}
 	prepared, err := h.service.PrepareStreamWithOptions(
 		c.Request.Context(),
+		principal.UserID,
 		sessionID,
 		request.Question,
 		conversation.StreamOptions{UseRAG: request.UseRAG},
@@ -210,6 +228,7 @@ func (h *SessionHandler) Stream(c *gin.Context) {
 	}
 	metadata := prepared.Metadata()
 	logger.InfoContext(c.Request.Context(), "session_stream_prepared",
+		"user_id", principal.UserID,
 		"session_id", sessionID,
 		"provider", h.providerName,
 		"model", metadata.Model,

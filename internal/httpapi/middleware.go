@@ -72,6 +72,10 @@ func requestLogger(logger *slog.Logger) gin.HandlerFunc {
 		c.Next()
 
 		status := c.Writer.Status()
+		if status < http.StatusBadRequest &&
+			(c.Request.URL.Path == "/healthz" || c.Request.URL.Path == "/readyz") {
+			return
+		}
 		level := slog.LevelInfo
 		if status >= http.StatusInternalServerError {
 			level = slog.LevelError

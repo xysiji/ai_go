@@ -13,13 +13,16 @@ import (
 	"syscall"
 	"time"
 
+	"ai_go/internal/auth"
 	"ai_go/internal/config"
 	"ai_go/internal/contextbuilder"
 	"ai_go/internal/conversation"
 	"ai_go/internal/database"
+	"ai_go/internal/database/mysqlmigration"
 	"ai_go/internal/document"
 	"ai_go/internal/embedding"
 	"ai_go/internal/httpapi"
+	"ai_go/internal/identity"
 	"ai_go/internal/knowledge"
 	"ai_go/internal/llm"
 	"ai_go/internal/llm/fake"
@@ -28,6 +31,8 @@ import (
 	"ai_go/internal/rag"
 	"ai_go/internal/store/mysqldocument"
 	"ai_go/internal/store/mysqlstore"
+	"ai_go/internal/store/mysqluser"
+	"ai_go/internal/store/ownership"
 	"ai_go/internal/store/redisstore"
 	"ai_go/internal/store/redisvector"
 )
@@ -35,6 +40,7 @@ import (
 const (
 	readHeaderTimeout = 5 * time.Second
 	idleTimeout       = 60 * time.Second
+	readinessTimeout  = 3 * time.Second
 )
 
 func main() {
@@ -55,6 +61,10 @@ func run() error {
 		return fmt.Errorf("create logger: %w", err)
 	}
 	slog.SetDefault(logger)
+	tokenManager, err := auth.NewManager(cfg.Auth.JWTSecret, cfg.Auth.Issuer, cfg.Auth.TokenTTL)
+	if err != nil {
+		return fmt.Errorf("create authentication token manager: %w", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -62,7 +72,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build model provider: %w", err)
 	}
-	db, sqlDB, err := database.OpenMySQL(ctx, database.MySQLConfig{
+	mysqlConfig := database.MySQLConfig{
 		Host:            cfg.MySQL.Host,
 		Port:            cfg.MySQL.Port,
 		Database:        cfg.MySQL.Database,
@@ -72,16 +82,45 @@ func run() error {
 		MaxOpenConns:    cfg.MySQL.MaxOpenConns,
 		MaxIdleConns:    cfg.MySQL.MaxIdleConns,
 		ConnMaxLifetime: cfg.MySQL.ConnMaxLifetime,
-	})
+	}
+	if err := mysqlmigration.Up(ctx, mysqlConfig); err != nil {
+		return fmt.Errorf("migrate MySQL schema: %w", err)
+	}
+	db, sqlDB, err := database.OpenMySQL(ctx, mysqlConfig)
 	if err != nil {
 		return fmt.Errorf("connect MySQL: %w", err)
 	}
 	defer sqlDB.Close()
-	if err := mysqlstore.Migrate(ctx, db); err != nil {
-		return fmt.Errorf("migrate MySQL schema: %w", err)
+	userRepository, err := mysqluser.New(db)
+	if err != nil {
+		return fmt.Errorf("create user repository: %w", err)
 	}
-	if err := mysqldocument.Migrate(ctx, db); err != nil {
-		return fmt.Errorf("migrate knowledge document schema: %w", err)
+	identityService, err := identity.NewService(userRepository, tokenManager)
+	if err != nil {
+		return fmt.Errorf("create identity service: %w", err)
+	}
+	var legacyOwnerID uint64
+	if cfg.Auth.BootstrapUsername != "" {
+		bootstrap, err := identityService.EnsureBootstrap(
+			ctx,
+			cfg.Auth.BootstrapUsername,
+			cfg.Auth.BootstrapPassword,
+		)
+		if err != nil {
+			return fmt.Errorf("ensure bootstrap user: %w", err)
+		}
+		legacyOwnerID = bootstrap.ID
+	}
+	ownershipResult, err := ownership.Backfill(ctx, db, legacyOwnerID)
+	if err != nil {
+		return fmt.Errorf("migrate record ownership: %w", err)
+	}
+	if ownershipResult.Sessions+ownershipResult.Documents > 0 {
+		logger.Info("ownership_migration_completed",
+			"sessions", ownershipResult.Sessions,
+			"documents", ownershipResult.Documents,
+			"legacy_owner_id", legacyOwnerID,
+		)
 	}
 	if err := mysqlstore.RecoverPendingMessages(ctx, db); err != nil {
 		return fmt.Errorf("recover pending messages: %w", err)
@@ -227,13 +266,28 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("create document handler: %w", err)
 	}
+	authHandler, err := httpapi.NewAuthHandler(identityService)
+	if err != nil {
+		return fmt.Errorf("create authentication handler: %w", err)
+	}
 
 	router := httpapi.NewRouter(httpapi.RouterConfig{
-		ServiceName: cfg.AppName,
-		Logger:      logger,
+		ServiceName:      cfg.AppName,
+		Logger:           logger,
+		ReadinessTimeout: readinessTimeout,
+		ReadinessChecks: []httpapi.ReadinessCheck{
+			{Name: "mysql", Check: sqlDB.PingContext},
+			{Name: "redis", Check: func(ctx context.Context) error {
+				return redisClient.Ping(ctx).Err()
+			}},
+			{Name: "vector_index", Check: vectorStore.Check},
+		},
 	})
-	httpapi.RegisterSessionRoutes(router, sessionHandler)
-	httpapi.RegisterDocumentRoutes(router, documentHandler)
+	httpapi.RegisterAuthRoutes(router, authHandler)
+	protected := router.Group("/api/v1")
+	protected.Use(httpapi.Authentication(tokenManager))
+	httpapi.RegisterSessionRoutes(protected, sessionHandler)
+	httpapi.RegisterDocumentRoutes(protected, documentHandler)
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(cfg.HTTPHost, strconv.Itoa(cfg.HTTPPort)),

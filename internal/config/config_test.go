@@ -34,6 +34,9 @@ func TestLoad(t *testing.T) {
 	if cfg.ShutdownTimeout != 3*time.Second {
 		t.Fatalf("ShutdownTimeout = %s, want %s", cfg.ShutdownTimeout, 3*time.Second)
 	}
+	if cfg.Auth.Issuer != "ai_go" || cfg.Auth.TokenTTL != defaultAuthTokenTTL {
+		t.Fatalf("Auth defaults = %+v", cfg.Auth)
+	}
 	if cfg.LLM.Provider != defaultLLMProvider {
 		t.Fatalf("LLM.Provider = %q, want %q", cfg.LLM.Provider, defaultLLMProvider)
 	}
@@ -171,6 +174,27 @@ func TestLoadRejectsInvalidPort(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsWeakJWTSecret(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("AUTH_JWT_SECRET", "too-short")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "AUTH_JWT_SECRET") {
+		t.Fatalf("Load() error = %v, want invalid AUTH_JWT_SECRET error", err)
+	}
+}
+
+func TestLoadRequiresCompleteBootstrapCredentials(t *testing.T) {
+	setRequiredEnvironment(t)
+	t.Setenv("AUTH_BOOTSTRAP_USERNAME", "legacy-owner")
+	t.Setenv("AUTH_BOOTSTRAP_PASSWORD", "")
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "AUTH_BOOTSTRAP") {
+		t.Fatalf("Load() error = %v, want incomplete bootstrap credentials error", err)
+	}
+}
+
 func TestLoadMySQLConfig(t *testing.T) {
 	setRequiredEnvironment(t)
 	t.Setenv("MYSQL_HOST", "db.internal")
@@ -203,6 +227,7 @@ func TestLoadMySQLConfig(t *testing.T) {
 func TestLoadRequiresMySQLPassword(t *testing.T) {
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
+	t.Setenv("AUTH_JWT_SECRET", "0123456789abcdef0123456789abcdef")
 	t.Setenv("MYSQL_PASSWORD", "")
 
 	_, err := Load()
@@ -415,6 +440,7 @@ func TestLoadRejectsInvalidDocumentChunkConfig(t *testing.T) {
 func TestLoadRequiresRedisPassword(t *testing.T) {
 	t.Setenv("APP_NAME", "ai_go")
 	t.Setenv("HTTP_PORT", "8080")
+	t.Setenv("AUTH_JWT_SECRET", "0123456789abcdef0123456789abcdef")
 	t.Setenv("MYSQL_PASSWORD", "test-password")
 	t.Setenv("REDIS_PASSWORD", "")
 
@@ -440,4 +466,5 @@ func setRequiredEnvironment(t *testing.T) {
 	t.Setenv("HTTP_PORT", "8080")
 	t.Setenv("MYSQL_PASSWORD", "test-password")
 	t.Setenv("REDIS_PASSWORD", "test-password")
+	t.Setenv("AUTH_JWT_SECRET", "0123456789abcdef0123456789abcdef")
 }

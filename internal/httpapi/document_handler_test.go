@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"ai_go/internal/auth"
 	"ai_go/internal/knowledge"
+	"github.com/gin-gonic/gin"
 )
 
 func TestDocumentRoutesCreateListAndDelete(t *testing.T) {
@@ -34,8 +36,8 @@ func TestDocumentRoutesCreateListAndDelete(t *testing.T) {
 	if response.Code != http.StatusCreated || !strings.Contains(response.Body.String(), documentID) {
 		t.Fatalf("create response = %d %s", response.Code, response.Body.String())
 	}
-	if service.filename != "notes.md" || service.content != "# Redis\ncache" {
-		t.Fatalf("ingest input = %q %q", service.filename, service.content)
+	if service.userID != 7 || service.filename != "notes.md" || service.content != "# Redis\ncache" {
+		t.Fatalf("ingest input = user %d, %q %q", service.userID, service.filename, service.content)
 	}
 
 	listResponse := httptest.NewRecorder()
@@ -99,20 +101,28 @@ type stubDocumentService struct {
 	filename  string
 	content   string
 	deletedID string
+	ownerID   uint64
+	userID    uint64
 }
 
-func (s *stubDocumentService) Ingest(_ context.Context, filename string, reader io.Reader) (knowledge.Document, error) {
+func (s *stubDocumentService) Ingest(_ context.Context, userID uint64, filename string, reader io.Reader) (knowledge.Document, error) {
 	data, _ := io.ReadAll(reader)
+	s.userID = userID
 	s.filename, s.content = filename, string(data)
 	return s.created, s.ingestErr
 }
 
-func (s *stubDocumentService) List(context.Context) ([]knowledge.Document, error) {
+func (s *stubDocumentService) List(_ context.Context, userID uint64) ([]knowledge.Document, error) {
+	s.userID = userID
 	return s.documents, nil
 }
 
-func (s *stubDocumentService) Delete(_ context.Context, documentID string) error {
+func (s *stubDocumentService) Delete(_ context.Context, userID uint64, documentID string) error {
+	s.userID = userID
 	s.deletedID = documentID
+	if s.ownerID != 0 && s.ownerID != userID {
+		return knowledge.ErrDocumentNotFound
+	}
 	return s.deleteErr
 }
 
@@ -124,6 +134,11 @@ func newDocumentTestRouter(t *testing.T, service DocumentService, maxBytes int64
 		t.Fatalf("NewDocumentHandler() error = %v", err)
 	}
 	router := NewRouter(RouterConfig{ServiceName: "test", Logger: logger})
-	RegisterDocumentRoutes(router, handler)
+	group := router.Group("/api/v1")
+	group.Use(func(c *gin.Context) {
+		c.Set(authPrincipalContextKey, auth.Principal{UserID: 7, Username: "alice"})
+		c.Next()
+	})
+	RegisterDocumentRoutes(group, handler)
 	return router
 }

@@ -31,6 +31,7 @@ var (
 
 type Session struct {
 	ID             uint64
+	UserID         uint64
 	Title          string
 	ContextVersion uint64
 	CreatedAt      time.Time
@@ -49,13 +50,14 @@ type Message struct {
 }
 
 type Repository interface {
-	CreateSession(ctx context.Context, title string) (Session, error)
-	ListSessions(ctx context.Context) ([]Session, error)
-	GetSession(ctx context.Context, sessionID uint64) (Session, error)
-	ListMessages(ctx context.Context, sessionID uint64) ([]Message, error)
-	CreateTurn(ctx context.Context, sessionID uint64, question, model string) (Message, Message, uint64, error)
+	CreateSession(ctx context.Context, userID uint64, title string) (Session, error)
+	ListSessions(ctx context.Context, userID uint64) ([]Session, error)
+	GetSession(ctx context.Context, userID, sessionID uint64) (Session, error)
+	ListMessages(ctx context.Context, userID, sessionID uint64) ([]Message, error)
+	CreateTurn(ctx context.Context, userID, sessionID uint64, question, model string) (Message, Message, uint64, error)
 	FinalizeAssistant(
 		ctx context.Context,
+		userID uint64,
 		messageID uint64,
 		content string,
 		status MessageStatus,

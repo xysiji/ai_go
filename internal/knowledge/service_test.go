@@ -20,11 +20,11 @@ func TestServiceIngestIsReadyAndDuplicateIsIdempotent(t *testing.T) {
 	service := newTestService(t, repository, vectors)
 	content := "# Redis\n\nRedis 缓存近期上下文。\n\n# MySQL\n\nMySQL 保存完整消息。"
 
-	created, err := service.Ingest(context.Background(), "roadmap.md", strings.NewReader(content))
+	created, err := service.Ingest(context.Background(), 1, "roadmap.md", strings.NewReader(content))
 	if err != nil {
 		t.Fatalf("Ingest() error = %v", err)
 	}
-	if created.Status != StatusReady || created.ChunkCount == 0 || vectors.upsertCalls != 1 {
+	if created.UserID != 1 || created.Status != StatusReady || created.ChunkCount == 0 || vectors.upsertCalls != 1 {
 		t.Fatalf("created = %+v, vector calls=%d", created, vectors.upsertCalls)
 	}
 	if len(vectors.records) != created.ChunkCount {
@@ -35,7 +35,7 @@ func TestServiceIngestIsReadyAndDuplicateIsIdempotent(t *testing.T) {
 	}
 
 	vectors.upsertErr = errors.New("must not be called for compatible duplicate")
-	duplicate, err := service.Ingest(context.Background(), "copy.md", strings.NewReader(content))
+	duplicate, err := service.Ingest(context.Background(), 1, "copy.md", strings.NewReader(content))
 	if err != nil {
 		t.Fatalf("duplicate Ingest() error = %v", err)
 	}
@@ -44,19 +44,46 @@ func TestServiceIngestIsReadyAndDuplicateIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestServiceIsolatesDocumentsByOwner(t *testing.T) {
+	repository := newMemoryRepository()
+	vectors := &recordingVectorStore{}
+	service := newTestService(t, repository, vectors)
+	created, err := service.Ingest(context.Background(), 7, "private.txt", strings.NewReader("private knowledge"))
+	if err != nil {
+		t.Fatalf("Ingest() error = %v", err)
+	}
+	other, err := service.Ingest(context.Background(), 8, "private.txt", strings.NewReader("private knowledge"))
+	if err != nil {
+		t.Fatalf("second user's Ingest() error = %v", err)
+	}
+	if other.ID == created.ID || other.UserID != 8 {
+		t.Fatalf("user-scoped document IDs = owner %q, other %+v", created.ID, other)
+	}
+
+	if documents, err := service.List(context.Background(), 8); err != nil || len(documents) != 1 || documents[0].ID != other.ID {
+		t.Fatalf("other user's List() = %+v, %v", documents, err)
+	}
+	if err := service.Delete(context.Background(), 8, created.ID); !errors.Is(err, ErrDocumentNotFound) {
+		t.Fatalf("other user's Delete() error = %v, want ErrDocumentNotFound", err)
+	}
+	if _, err := repository.Get(context.Background(), 7, created.ID); err != nil {
+		t.Fatalf("owner Get() after denied delete error = %v", err)
+	}
+}
+
 func TestServiceMarksFailedAndCleansVectors(t *testing.T) {
 	repository := newMemoryRepository()
 	vectors := &recordingVectorStore{upsertErr: errors.New("redis unavailable")}
 	service := newTestService(t, repository, vectors)
 
-	_, err := service.Ingest(context.Background(), "notes.txt", strings.NewReader("Redis context cache is bounded."))
+	_, err := service.Ingest(context.Background(), 1, "notes.txt", strings.NewReader("Redis context cache is bounded."))
 	if err == nil || !strings.Contains(err.Error(), "redis unavailable") {
 		t.Fatalf("Ingest() error = %v", err)
 	}
 	if vectors.deleteCalls != 1 {
 		t.Fatalf("vector cleanup calls = %d, want 1", vectors.deleteCalls)
 	}
-	documents, _ := repository.List(context.Background())
+	documents, _ := repository.List(context.Background(), 1)
 	if len(documents) != 1 || documents[0].Status != StatusFailed || documents[0].ErrorMessage == "" {
 		t.Fatalf("failed documents = %+v", documents)
 	}
@@ -66,17 +93,17 @@ func TestServiceDeleteRemovesAllLayers(t *testing.T) {
 	repository := newMemoryRepository()
 	vectors := &recordingVectorStore{}
 	service := newTestService(t, repository, vectors)
-	created, err := service.Ingest(context.Background(), "notes.txt", strings.NewReader("bounded Redis context"))
+	created, err := service.Ingest(context.Background(), 1, "notes.txt", strings.NewReader("bounded Redis context"))
 	if err != nil {
 		t.Fatalf("Ingest() error = %v", err)
 	}
-	if err := service.Delete(context.Background(), created.ID); err != nil {
+	if err := service.Delete(context.Background(), 1, created.ID); err != nil {
 		t.Fatalf("Delete() error = %v", err)
 	}
 	if vectors.deleteCalls != 1 {
 		t.Fatalf("vector delete calls = %d", vectors.deleteCalls)
 	}
-	if _, err := repository.Get(context.Background(), created.ID); !errors.Is(err, ErrDocumentNotFound) {
+	if _, err := repository.Get(context.Background(), 1, created.ID); !errors.Is(err, ErrDocumentNotFound) {
 		t.Fatalf("Get() deleted error = %v", err)
 	}
 }
@@ -128,9 +155,9 @@ func (r *memoryRepository) UpsertProcessing(_ context.Context, value Document) (
 	return value, nil
 }
 
-func (r *memoryRepository) MarkReady(_ context.Context, id string, count int) error {
+func (r *memoryRepository) MarkReady(_ context.Context, userID uint64, id string, count int) error {
 	value, found := r.documents[id]
-	if !found {
+	if !found || value.UserID != userID {
 		return ErrDocumentNotFound
 	}
 	if value.Status != StatusProcessing {
@@ -141,9 +168,9 @@ func (r *memoryRepository) MarkReady(_ context.Context, id string, count int) er
 	return nil
 }
 
-func (r *memoryRepository) MarkFailed(_ context.Context, id, message string) error {
+func (r *memoryRepository) MarkFailed(_ context.Context, userID uint64, id, message string) error {
 	value, found := r.documents[id]
-	if !found {
+	if !found || value.UserID != userID {
 		return ErrDocumentNotFound
 	}
 	if value.Status != StatusProcessing {
@@ -154,28 +181,41 @@ func (r *memoryRepository) MarkFailed(_ context.Context, id, message string) err
 	return nil
 }
 
-func (r *memoryRepository) Get(_ context.Context, id string) (Document, error) {
+func (r *memoryRepository) Get(_ context.Context, userID uint64, id string) (Document, error) {
 	value, found := r.documents[id]
-	if !found {
+	if !found || value.UserID != userID {
 		return Document{}, ErrDocumentNotFound
 	}
 	return value, nil
 }
 
-func (r *memoryRepository) List(context.Context) ([]Document, error) {
+func (r *memoryRepository) List(_ context.Context, userID uint64) ([]Document, error) {
 	values := make([]Document, 0, len(r.documents))
 	for _, value := range r.documents {
-		values = append(values, value)
+		if value.UserID == userID {
+			values = append(values, value)
+		}
 	}
 	return values, nil
 }
 
-func (r *memoryRepository) Delete(_ context.Context, id string) error {
-	if _, found := r.documents[id]; !found {
+func (r *memoryRepository) Delete(_ context.Context, userID uint64, id string) error {
+	value, found := r.documents[id]
+	if !found || value.UserID != userID {
 		return ErrDocumentNotFound
 	}
 	delete(r.documents, id)
 	return nil
+}
+
+func (r *memoryRepository) CountByStoragePath(_ context.Context, storagePath string) (int64, error) {
+	var count int64
+	for _, value := range r.documents {
+		if value.StoragePath == storagePath {
+			count++
+		}
+	}
+	return count, nil
 }
 
 type recordingVectorStore struct {
@@ -187,7 +227,7 @@ type recordingVectorStore struct {
 
 func (s *recordingVectorStore) CreateIndex(context.Context) error { return nil }
 
-func (s *recordingVectorStore) UpsertChunks(_ context.Context, _ string, records []vectorstore.Record) error {
+func (s *recordingVectorStore) UpsertChunks(_ context.Context, _ uint64, _ string, records []vectorstore.Record) error {
 	s.upsertCalls++
 	if s.upsertErr != nil {
 		return s.upsertErr
@@ -196,11 +236,11 @@ func (s *recordingVectorStore) UpsertChunks(_ context.Context, _ string, records
 	return nil
 }
 
-func (s *recordingVectorStore) Search(context.Context, []float32, int) ([]vectorstore.SearchResult, error) {
+func (s *recordingVectorStore) Search(context.Context, uint64, []float32, int) ([]vectorstore.SearchResult, error) {
 	return nil, nil
 }
 
-func (s *recordingVectorStore) DeleteDocument(context.Context, string) error {
+func (s *recordingVectorStore) DeleteDocument(context.Context, uint64, string) error {
 	s.deleteCalls++
 	s.records = nil
 	return nil

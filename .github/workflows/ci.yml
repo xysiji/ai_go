@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Quality and race tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify formatting
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            printf 'Unformatted Go files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Verify modules
+        run: go mod verify
+      - name: Unit tests with race detector
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Build commands
+        run: go build ./cmd/...
+
+  integration:
+    name: MySQL and Redis integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4.9
+        env:
+          MYSQL_ROOT_PASSWORD: ai_go_root_ci_password
+          MYSQL_DATABASE: ai_go
+          MYSQL_USER: ai_go
+          MYSQL_PASSWORD: ai_go_ci_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -u root -pai_go_root_ci_password --silent"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+      redis:
+        image: redis:8.4.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping || redis-cli -a ai_go_redis_ci_password --no-auth-warning ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=30
+        env:
+          REDIS_PASSWORD: ai_go_redis_ci_password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Require Redis authentication
+        run: |
+          docker exec ${{ job.services.redis.id }} redis-cli CONFIG SET requirepass ai_go_redis_ci_password
+      - name: Run integration suites
+        env:
+          MYSQL_INTEGRATION_TEST: "1"
+          E2E_INTEGRATION_TEST: "1"
+          REDIS_INTEGRATION_TEST: "1"
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_PORT: "3306"
+          MYSQL_DATABASE: ai_go
+          MYSQL_USER: ai_go
+          MYSQL_PASSWORD: ai_go_ci_password
+          MYSQL_ROOT_PASSWORD: ai_go_root_ci_password
+          REDIS_HOST: 127.0.0.1
+          REDIS_PORT: "6379"
+          REDIS_PASSWORD: ai_go_redis_ci_password
+        run: >-
+          go test -p 1 -count=1
+          ./internal/store/mysqlstore
+          ./internal/database/mysqlmigration
+          ./internal/store/mysqldocument
+          ./internal/store/mysqluser
+          ./internal/store/ownership
+          ./internal/store/redisstore
+          ./internal/store/redisvector
+          ./internal/knowledge

@@ -33,5 +33,5 @@ type Result struct {
 }
 
 type Grounder interface {
-	Ground(ctx context.Context, question string) (Result, error)
+	Ground(ctx context.Context, userID uint64, question string) (Result, error)
 }

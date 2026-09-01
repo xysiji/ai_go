@@ -15,6 +15,7 @@ import (
 )
 
 type documentModel struct {
+	UserID             uint64    `gorm:"not null;index:idx_documents_user_updated,priority:1"`
 	ID                 string    `gorm:"primaryKey;size:32"`
 	OriginalFilename   string    `gorm:"size:255;not null"`
 	StoragePath        string    `gorm:"size:512;not null"`
@@ -30,7 +31,7 @@ type documentModel struct {
 	EmbeddingDimension int       `gorm:"not null"`
 	VectorIndexVersion string    `gorm:"size:32;not null"`
 	CreatedAt          time.Time `gorm:"type:datetime(6);not null"`
-	UpdatedAt          time.Time `gorm:"type:datetime(6);not null;index"`
+	UpdatedAt          time.Time `gorm:"type:datetime(6);not null;index;index:idx_documents_user_updated,priority:2"`
 }
 
 func (documentModel) TableName() string { return "knowledge_documents" }
@@ -42,16 +43,6 @@ func New(db *gorm.DB) (*Repository, error) {
 		return nil, fmt.Errorf("MySQL GORM database is required")
 	}
 	return &Repository{db: db}, nil
-}
-
-func Migrate(ctx context.Context, db *gorm.DB) error {
-	if db == nil {
-		return fmt.Errorf("MySQL GORM database is required")
-	}
-	if err := db.WithContext(ctx).AutoMigrate(&documentModel{}); err != nil {
-		return fmt.Errorf("auto-migrate knowledge document schema: %w", err)
-	}
-	return nil
 }
 
 func (r *Repository) UpsertProcessing(ctx context.Context, document knowledge.Document) (knowledge.Document, error) {
@@ -73,21 +64,21 @@ func (r *Repository) UpsertProcessing(ctx context.Context, document knowledge.Do
 	if err != nil {
 		return knowledge.Document{}, fmt.Errorf("upsert processing document: %w", err)
 	}
-	return r.Get(ctx, document.ID)
+	return r.Get(ctx, document.UserID, document.ID)
 }
 
-func (r *Repository) MarkReady(ctx context.Context, documentID string, chunkCount int) error {
+func (r *Repository) MarkReady(ctx context.Context, userID uint64, documentID string, chunkCount int) error {
 	if strings.TrimSpace(documentID) == "" || chunkCount <= 0 {
 		return knowledge.ErrInvalidDocument
 	}
-	return r.updateProcessing(ctx, documentID, map[string]any{
+	return r.updateProcessing(ctx, userID, documentID, map[string]any{
 		"status":        knowledge.StatusReady,
 		"chunk_count":   chunkCount,
 		"error_message": "",
 	})
 }
 
-func (r *Repository) MarkFailed(ctx context.Context, documentID, errorMessage string) error {
+func (r *Repository) MarkFailed(ctx context.Context, userID uint64, documentID, errorMessage string) error {
 	if strings.TrimSpace(documentID) == "" {
 		return knowledge.ErrInvalidDocument
 	}
@@ -95,24 +86,24 @@ func (r *Repository) MarkFailed(ctx context.Context, documentID, errorMessage st
 	if len(errorMessage) > 2000 {
 		errorMessage = errorMessage[:2000]
 	}
-	return r.updateProcessing(ctx, documentID, map[string]any{
+	return r.updateProcessing(ctx, userID, documentID, map[string]any{
 		"status":        knowledge.StatusFailed,
 		"chunk_count":   0,
 		"error_message": errorMessage,
 	})
 }
 
-func (r *Repository) updateProcessing(ctx context.Context, documentID string, values map[string]any) error {
+func (r *Repository) updateProcessing(ctx context.Context, userID uint64, documentID string, values map[string]any) error {
 	values["updated_at"] = time.Now().UTC()
 	result := r.db.WithContext(ctx).Model(&documentModel{}).
-		Where("id = ? AND status = ?", documentID, knowledge.StatusProcessing).
+		Where("id = ? AND user_id = ? AND status = ?", documentID, userID, knowledge.StatusProcessing).
 		Updates(values)
 	if result.Error != nil {
 		return fmt.Errorf("update knowledge document state: %w", result.Error)
 	}
 	if result.RowsAffected != 1 {
 		var count int64
-		if err := r.db.WithContext(ctx).Model(&documentModel{}).Where("id = ?", documentID).Count(&count).Error; err != nil {
+		if err := r.db.WithContext(ctx).Model(&documentModel{}).Where("id = ? AND user_id = ?", documentID, userID).Count(&count).Error; err != nil {
 			return fmt.Errorf("check knowledge document state: %w", err)
 		}
 		if count == 0 {
@@ -123,9 +114,9 @@ func (r *Repository) updateProcessing(ctx context.Context, documentID string, va
 	return nil
 }
 
-func (r *Repository) Get(ctx context.Context, documentID string) (knowledge.Document, error) {
+func (r *Repository) Get(ctx context.Context, userID uint64, documentID string) (knowledge.Document, error) {
 	var model documentModel
-	err := r.db.WithContext(ctx).First(&model, "id = ?", documentID).Error
+	err := r.db.WithContext(ctx).First(&model, "id = ? AND user_id = ?", documentID, userID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return knowledge.Document{}, knowledge.ErrDocumentNotFound
 	}
@@ -135,9 +126,9 @@ func (r *Repository) Get(ctx context.Context, documentID string) (knowledge.Docu
 	return mapDocument(model), nil
 }
 
-func (r *Repository) List(ctx context.Context) ([]knowledge.Document, error) {
+func (r *Repository) List(ctx context.Context, userID uint64) ([]knowledge.Document, error) {
 	var models []documentModel
-	if err := r.db.WithContext(ctx).Order("updated_at DESC").Order("id ASC").Find(&models).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("user_id = ?", userID).Order("updated_at DESC").Order("id ASC").Find(&models).Error; err != nil {
 		return nil, fmt.Errorf("list knowledge documents: %w", err)
 	}
 	documents := make([]knowledge.Document, 0, len(models))
@@ -147,8 +138,8 @@ func (r *Repository) List(ctx context.Context) ([]knowledge.Document, error) {
 	return documents, nil
 }
 
-func (r *Repository) Delete(ctx context.Context, documentID string) error {
-	result := r.db.WithContext(ctx).Delete(&documentModel{}, "id = ?", documentID)
+func (r *Repository) Delete(ctx context.Context, userID uint64, documentID string) error {
+	result := r.db.WithContext(ctx).Delete(&documentModel{}, "id = ? AND user_id = ?", documentID, userID)
 	if result.Error != nil {
 		return fmt.Errorf("delete knowledge document: %w", result.Error)
 	}
@@ -158,8 +149,16 @@ func (r *Repository) Delete(ctx context.Context, documentID string) error {
 	return nil
 }
 
+func (r *Repository) CountByStoragePath(ctx context.Context, storagePath string) (int64, error) {
+	var count int64
+	if err := r.db.WithContext(ctx).Model(&documentModel{}).Where("storage_path = ?", storagePath).Count(&count).Error; err != nil {
+		return 0, fmt.Errorf("count documents by storage path: %w", err)
+	}
+	return count, nil
+}
+
 func validateProcessingDocument(document knowledge.Document) error {
-	if strings.TrimSpace(document.ID) == "" || strings.TrimSpace(document.OriginalFilename) == "" ||
+	if document.UserID == 0 || strings.TrimSpace(document.ID) == "" || strings.TrimSpace(document.OriginalFilename) == "" ||
 		strings.TrimSpace(document.StoragePath) == "" || strings.TrimSpace(document.Format) == "" ||
 		strings.TrimSpace(document.ContentHash) == "" || strings.TrimSpace(document.ChunkVersion) == "" ||
 		document.ChunkSize <= 0 || document.ChunkOverlap < 0 || document.ChunkOverlap >= document.ChunkSize ||
@@ -172,7 +171,7 @@ func validateProcessingDocument(document knowledge.Document) error {
 
 func mapToModel(document knowledge.Document) documentModel {
 	return documentModel{
-		ID: document.ID, OriginalFilename: document.OriginalFilename, StoragePath: document.StoragePath,
+		UserID: document.UserID, ID: document.ID, OriginalFilename: document.OriginalFilename, StoragePath: document.StoragePath,
 		Format: document.Format, ContentHash: document.ContentHash, Status: string(document.Status),
 		ErrorMessage: document.ErrorMessage, ChunkCount: document.ChunkCount,
 		ChunkVersion: document.ChunkVersion, ChunkSize: document.ChunkSize, ChunkOverlap: document.ChunkOverlap,
@@ -183,7 +182,7 @@ func mapToModel(document knowledge.Document) documentModel {
 
 func mapDocument(model documentModel) knowledge.Document {
 	return knowledge.Document{
-		ID: model.ID, OriginalFilename: model.OriginalFilename, StoragePath: model.StoragePath,
+		UserID: model.UserID, ID: model.ID, OriginalFilename: model.OriginalFilename, StoragePath: model.StoragePath,
 		Format: model.Format, ContentHash: model.ContentHash, Status: knowledge.DocumentStatus(model.Status),
 		ErrorMessage: model.ErrorMessage, ChunkCount: model.ChunkCount,
 		ChunkVersion: model.ChunkVersion, ChunkSize: model.ChunkSize, ChunkOverlap: model.ChunkOverlap,

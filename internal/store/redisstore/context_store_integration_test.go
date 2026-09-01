@@ -3,6 +3,7 @@ package redisstore
 import (
 	"context"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -19,7 +20,7 @@ func TestContextStoreAgainstRedis(t *testing.T) {
 	defer cancel()
 	client, err := database.NewRedis(database.RedisConfig{
 		Host:           integrationRedisEnv("REDIS_HOST", "127.0.0.1"),
-		Port:           6379,
+		Port:           integrationRedisPort(t),
 		Password:       integrationRedisEnv("REDIS_PASSWORD", "ai_go_redis_dev_password"),
 		DB:             0,
 		ConnectTimeout: 2 * time.Second,
@@ -89,4 +90,13 @@ func integrationRedisEnv(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func integrationRedisPort(t *testing.T) int {
+	t.Helper()
+	port, err := strconv.Atoi(integrationRedisEnv("REDIS_PORT", "6379"))
+	if err != nil || port < 1 || port > 65535 {
+		t.Fatalf("REDIS_PORT is invalid: %v", err)
+	}
+	return port
 }

@@ -31,11 +31,11 @@ func TestRetrieverFiltersDeduplicatesAndExpandsNeighbors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRetriever() error = %v", err)
 	}
-	sources, err := retriever.Retrieve(context.Background(), "Redis cache")
+	sources, err := retriever.Retrieve(context.Background(), 1, "Redis cache")
 	if err != nil {
 		t.Fatalf("Retrieve() error = %v", err)
 	}
-	if store.topK != 4 || embedder.query != "Redis cache" {
+	if store.userID != 1 || store.topK != 4 || embedder.query != "Redis cache" {
 		t.Fatalf("retrieval input = topK %d, query %q", store.topK, embedder.query)
 	}
 	if len(sources) != 3 {
@@ -53,12 +53,17 @@ func TestRetrieverFiltersDeduplicatesAndExpandsNeighbors(t *testing.T) {
 }
 
 func TestRetrieverReturnsEmptyBelowThreshold(t *testing.T) {
+	foreign := chunkMetadata("foreign", "secret", 0, "other user's content")
+	foreign.UserID = 2
 	retriever, _ := NewRetriever(
 		&stubEmbedder{vector: []float32{1}},
-		&stubSearcher{results: []vectorstore.SearchResult{{Metadata: chunkMetadata("d", "c", 0, "value"), Score: 0.1}}},
+		&stubSearcher{results: []vectorstore.SearchResult{
+			{Metadata: foreign, Score: 0.99},
+			{Metadata: chunkMetadata("d", "c", 0, "value"), Score: 0.1},
+		}},
 		RetrieverConfig{CandidateK: 2, TopK: 1, MinSimilarity: 0.5, MaxSources: 1},
 	)
-	sources, err := retriever.Retrieve(context.Background(), "unknown")
+	sources, err := retriever.Retrieve(context.Background(), 1, "unknown")
 	if err != nil || len(sources) != 0 {
 		t.Fatalf("Retrieve() = %+v, %v", sources, err)
 	}
@@ -73,7 +78,7 @@ func TestRetrieverPropagatesDependenciesAndValidatesConfig(t *testing.T) {
 		&stubEmbedder{vector: []float32{1}}, &stubSearcher{searchErr: searchFailure},
 		RetrieverConfig{CandidateK: 1, TopK: 1, MinSimilarity: 0, MaxSources: 1},
 	)
-	if _, err := retriever.Retrieve(context.Background(), "question"); !errors.Is(err, searchFailure) {
+	if _, err := retriever.Retrieve(context.Background(), 1, "question"); !errors.Is(err, searchFailure) {
 		t.Fatalf("Retrieve() error = %v", err)
 	}
 }
@@ -97,21 +102,24 @@ type stubSearcher struct {
 	results   []vectorstore.SearchResult
 	chunks    map[string][]vectorstore.ChunkMetadata
 	searchErr error
+	userID    uint64
 	topK      int
 }
 
-func (s *stubSearcher) Search(_ context.Context, _ []float32, topK int) ([]vectorstore.SearchResult, error) {
+func (s *stubSearcher) Search(_ context.Context, userID uint64, _ []float32, topK int) ([]vectorstore.SearchResult, error) {
+	s.userID = userID
 	s.topK = topK
 	return append([]vectorstore.SearchResult(nil), s.results...), s.searchErr
 }
 
-func (s *stubSearcher) ListDocumentChunks(_ context.Context, documentID string) ([]vectorstore.ChunkMetadata, error) {
+func (s *stubSearcher) ListDocumentChunks(_ context.Context, userID uint64, documentID string) ([]vectorstore.ChunkMetadata, error) {
+	s.userID = userID
 	return append([]vectorstore.ChunkMetadata(nil), s.chunks[documentID]...), nil
 }
 
 func chunkMetadata(documentID, chunkID string, ordinal int, content string) vectorstore.ChunkMetadata {
 	return vectorstore.ChunkMetadata{
-		DocumentID: documentID, ChunkID: chunkID, Ordinal: ordinal, Content: content,
+		UserID: 1, DocumentID: documentID, ChunkID: chunkID, Ordinal: ordinal, Content: content,
 		Filename: "roadmap.md", Heading: "Redis", StartRune: ordinal * 10, EndRune: ordinal*10 + 5,
 		ChunkVersion: "v1",
 	}

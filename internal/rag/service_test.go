@@ -23,7 +23,7 @@ func TestServiceDropsLowestPrioritySourcesToFitBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	result, err := service.Ground(context.Background(), "问题")
+	result, err := service.Ground(context.Background(), 1, "问题")
 	if err != nil {
 		t.Fatalf("Ground() error = %v", err)
 	}

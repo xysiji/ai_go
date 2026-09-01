@@ -2,10 +2,13 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	"ai_go/internal/document"
@@ -52,7 +55,10 @@ func NewService(
 	}, nil
 }
 
-func (s *Service) Ingest(ctx context.Context, filename string, reader io.Reader) (Document, error) {
+func (s *Service) Ingest(ctx context.Context, userID uint64, filename string, reader io.Reader) (Document, error) {
+	if userID == 0 {
+		return Document{}, ErrInvalidDocument
+	}
 	saved, err := s.storage.Save(ctx, filename, reader)
 	if err != nil {
 		return Document{}, err
@@ -71,15 +77,16 @@ func (s *Service) Ingest(ctx context.Context, filename string, reader io.Reader)
 		return Document{}, fmt.Errorf("%w: document produced no chunks", ErrInvalidDocument)
 	}
 
+	documentID := ownedIdentifier("doc", userID, processed.Document.ID)
 	metadata := Document{
-		ID: processed.Document.ID, OriginalFilename: saved.OriginalFilename,
+		UserID: userID, ID: documentID, OriginalFilename: saved.OriginalFilename,
 		StoragePath: saved.RelativePath, Format: string(processed.Document.Format),
 		ContentHash: processed.Document.ContentHash, Status: StatusProcessing,
 		ChunkVersion: s.config.ChunkVersion, ChunkSize: s.config.ChunkSize,
 		ChunkOverlap: s.config.ChunkOverlap, EmbeddingModel: s.embedder.ModelName(),
 		EmbeddingDimension: s.embedder.Dimension(), VectorIndexVersion: s.config.VectorIndexVersion,
 	}
-	existing, existingErr := s.repository.Get(ctx, metadata.ID)
+	existing, existingErr := s.repository.Get(ctx, userID, metadata.ID)
 	if existingErr == nil && compatibleReadyDocument(existing, metadata) {
 		return existing, nil
 	}
@@ -94,17 +101,17 @@ func (s *Service) Ingest(ctx context.Context, filename string, reader io.Reader)
 		return Document{}, fmt.Errorf("save processing document: %w", err)
 	}
 
-	records, err := s.embedChunks(ctx, processed.Chunks, saved.OriginalFilename)
+	records, err := s.embedChunks(ctx, userID, metadata.ID, processed.Chunks, saved.OriginalFilename)
 	if err != nil {
-		return Document{}, s.failIngestion(metadata.ID, err)
+		return Document{}, s.failIngestion(userID, metadata.ID, err)
 	}
-	if err := s.vectors.UpsertChunks(ctx, metadata.ID, records); err != nil {
-		return Document{}, s.failIngestion(metadata.ID, fmt.Errorf("store document vectors: %w", err))
+	if err := s.vectors.UpsertChunks(ctx, userID, metadata.ID, records); err != nil {
+		return Document{}, s.failIngestion(userID, metadata.ID, fmt.Errorf("store document vectors: %w", err))
 	}
-	if err := s.repository.MarkReady(ctx, metadata.ID, len(records)); err != nil {
-		return Document{}, s.failIngestion(metadata.ID, fmt.Errorf("mark document ready: %w", err))
+	if err := s.repository.MarkReady(ctx, userID, metadata.ID, len(records)); err != nil {
+		return Document{}, s.failIngestion(userID, metadata.ID, fmt.Errorf("mark document ready: %w", err))
 	}
-	ready, err := s.repository.Get(ctx, metadata.ID)
+	ready, err := s.repository.Get(ctx, userID, metadata.ID)
 	if err != nil {
 		return Document{}, fmt.Errorf("load ready document: %w", err)
 	}
@@ -123,6 +130,8 @@ func compatibleReadyDocument(existing, candidate Document) bool {
 
 func (s *Service) embedChunks(
 	ctx context.Context,
+	userID uint64,
+	documentID string,
 	chunks []document.Chunk,
 	originalFilename string,
 ) ([]vectorstore.Record, error) {
@@ -150,7 +159,8 @@ func (s *Service) embedChunks(
 			}
 			records = append(records, vectorstore.Record{
 				Metadata: vectorstore.ChunkMetadata{
-					ChunkID: chunk.ID, DocumentID: chunk.DocumentID, Ordinal: chunk.Ordinal,
+					UserID: userID, ChunkID: ownedIdentifier("chk", userID, chunk.ID),
+					DocumentID: documentID, Ordinal: chunk.Ordinal,
 					Content: chunk.Content, ContentHash: chunk.ContentHash, Source: chunk.Source,
 					Filename: originalFilename, Heading: chunk.Heading, StartRune: chunk.StartRune,
 					EndRune: chunk.EndRune, ChunkVersion: chunk.ChunkVersion,
@@ -162,36 +172,50 @@ func (s *Service) embedChunks(
 	return records, nil
 }
 
-func (s *Service) failIngestion(documentID string, cause error) error {
+func (s *Service) failIngestion(userID uint64, documentID string, cause error) error {
 	cleanupCtx := context.Background()
-	if err := s.vectors.DeleteDocument(cleanupCtx, documentID); err != nil {
+	if err := s.vectors.DeleteDocument(cleanupCtx, userID, documentID); err != nil {
 		s.logger.Error("knowledge_vector_cleanup_failed", "document_id", documentID, "error", err)
 	}
-	if err := s.repository.MarkFailed(cleanupCtx, documentID, cause.Error()); err != nil &&
+	if err := s.repository.MarkFailed(cleanupCtx, userID, documentID, cause.Error()); err != nil &&
 		!errors.Is(err, ErrStateConflict) {
 		s.logger.Error("knowledge_mark_failed_error", "document_id", documentID, "error", err)
 	}
 	return cause
 }
 
-func (s *Service) List(ctx context.Context) ([]Document, error) {
-	return s.repository.List(ctx)
+func (s *Service) List(ctx context.Context, userID uint64) ([]Document, error) {
+	return s.repository.List(ctx, userID)
 }
 
-func (s *Service) Delete(ctx context.Context, documentID string) error {
-	document, err := s.repository.Get(ctx, documentID)
+func (s *Service) Delete(ctx context.Context, userID uint64, documentID string) error {
+	document, err := s.repository.Get(ctx, userID, documentID)
 	if err != nil {
 		return err
 	}
-	if err := s.vectors.DeleteDocument(ctx, documentID); err != nil {
+	if err := s.vectors.DeleteDocument(ctx, userID, documentID); err != nil {
 		return fmt.Errorf("delete document vectors: %w", err)
 	}
-	if err := s.repository.Delete(ctx, documentID); err != nil {
+	if err := s.repository.Delete(ctx, userID, documentID); err != nil {
 		return err
 	}
-	if err := s.storage.Delete(ctx, document.StoragePath); err != nil {
-		s.logger.Error("knowledge_file_cleanup_failed", "document_id", documentID, "error", err)
-		return err
+	references, err := s.repository.CountByStoragePath(ctx, document.StoragePath)
+	if err != nil {
+		return fmt.Errorf("count stored document references: %w", err)
+	}
+	if references == 0 {
+		if err := s.storage.Delete(ctx, document.StoragePath); err != nil {
+			s.logger.Error("knowledge_file_cleanup_failed", "document_id", documentID, "error", err)
+			return err
+		}
 	}
 	return nil
+}
+
+func ownedIdentifier(prefix string, userID uint64, baseID string) string {
+	digest := sha256.New()
+	digest.Write([]byte(strconv.FormatUint(userID, 10)))
+	digest.Write([]byte{0})
+	digest.Write([]byte(baseID))
+	return prefix + "_" + hex.EncodeToString(digest.Sum(nil))[:24]
 }

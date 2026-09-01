@@ -28,16 +28,38 @@ type MySQLConfig struct {
 }
 
 func OpenMySQL(ctx context.Context, config MySQLConfig) (*gorm.DB, *sql.DB, error) {
+	sqlDB, err := OpenSQLMySQL(ctx, config, false)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	db, err := gorm.Open(mysql.New(mysql.Config{Conn: sqlDB}), &gorm.Config{
+		NowFunc: func() time.Time { return time.Now().UTC() },
+		Logger:  logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		_ = sqlDB.Close()
+		return nil, nil, fmt.Errorf("open MySQL with GORM: %w", err)
+	}
+
+	return db, sqlDB, nil
+}
+
+// OpenSQLMySQL opens a checked database/sql pool. Multi-statements are kept
+// disabled for the application and enabled only on the short-lived migration
+// connection.
+func OpenSQLMySQL(ctx context.Context, config MySQLConfig, multiStatements bool) (*sql.DB, error) {
 	driverConfig := drivermysql.Config{
-		User:      config.User,
-		Passwd:    config.Password,
-		Net:       "tcp",
-		Addr:      net.JoinHostPort(config.Host, strconv.Itoa(config.Port)),
-		DBName:    config.Database,
-		Collation: "utf8mb4_0900_ai_ci",
-		ParseTime: true,
-		Loc:       time.UTC,
-		Timeout:   config.ConnectTimeout,
+		User:            config.User,
+		Passwd:          config.Password,
+		Net:             "tcp",
+		Addr:            net.JoinHostPort(config.Host, strconv.Itoa(config.Port)),
+		DBName:          config.Database,
+		Collation:       "utf8mb4_0900_ai_ci",
+		ParseTime:       true,
+		Loc:             time.UTC,
+		Timeout:         config.ConnectTimeout,
+		MultiStatements: multiStatements,
 		Params: map[string]string{
 			"charset":   "utf8mb4",
 			"time_zone": "'+00:00'",
@@ -45,17 +67,9 @@ func OpenMySQL(ctx context.Context, config MySQLConfig) (*gorm.DB, *sql.DB, erro
 	}
 	dsn := driverConfig.FormatDSN()
 
-	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
-		NowFunc: func() time.Time { return time.Now().UTC() },
-		Logger:  logger.Default.LogMode(logger.Silent),
-	})
+	sqlDB, err := sql.Open("mysql", dsn)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open MySQL: %w", err)
-	}
-
-	sqlDB, err := db.DB()
-	if err != nil {
-		return nil, nil, fmt.Errorf("get MySQL connection pool: %w", err)
+		return nil, fmt.Errorf("open MySQL: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(config.MaxOpenConns)
 	sqlDB.SetMaxIdleConns(config.MaxIdleConns)
@@ -65,8 +79,8 @@ func OpenMySQL(ctx context.Context, config MySQLConfig) (*gorm.DB, *sql.DB, erro
 	defer cancel()
 	if err := sqlDB.PingContext(pingCtx); err != nil {
 		_ = sqlDB.Close()
-		return nil, nil, fmt.Errorf("ping MySQL: %w", err)
+		return nil, fmt.Errorf("ping MySQL: %w", err)
 	}
 
-	return db, sqlDB, nil
+	return sqlDB, nil
 }

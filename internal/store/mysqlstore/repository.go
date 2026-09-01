@@ -14,10 +14,11 @@ import (
 
 type sessionModel struct {
 	ID             uint64    `gorm:"primaryKey;autoIncrement"`
+	UserID         uint64    `gorm:"not null;index:idx_sessions_user_updated,priority:1"`
 	Title          string    `gorm:"size:200;not null"`
 	ContextVersion uint64    `gorm:"not null;default:0"`
 	CreatedAt      time.Time `gorm:"type:datetime(6);not null"`
-	UpdatedAt      time.Time `gorm:"type:datetime(6);not null;index"`
+	UpdatedAt      time.Time `gorm:"type:datetime(6);not null;index;index:idx_sessions_user_updated,priority:2"`
 }
 
 func (sessionModel) TableName() string { return "sessions" }
@@ -47,16 +48,6 @@ func New(db *gorm.DB) (*Repository, error) {
 	return &Repository{db: db}, nil
 }
 
-func Migrate(ctx context.Context, db *gorm.DB) error {
-	if db == nil {
-		return fmt.Errorf("MySQL GORM database is required")
-	}
-	if err := db.WithContext(ctx).AutoMigrate(&sessionModel{}, &messageModel{}); err != nil {
-		return fmt.Errorf("auto-migrate conversation schema: %w", err)
-	}
-	return nil
-}
-
 // RecoverPendingMessages marks responses interrupted by a previous process exit.
 func RecoverPendingMessages(ctx context.Context, db *gorm.DB) error {
 	result := db.WithContext(ctx).
@@ -72,17 +63,21 @@ func RecoverPendingMessages(ctx context.Context, db *gorm.DB) error {
 	return nil
 }
 
-func (r *Repository) CreateSession(ctx context.Context, title string) (conversation.Session, error) {
-	model := sessionModel{Title: title}
+func (r *Repository) CreateSession(ctx context.Context, userID uint64, title string) (conversation.Session, error) {
+	if userID == 0 {
+		return conversation.Session{}, conversation.ErrSessionNotFound
+	}
+	model := sessionModel{UserID: userID, Title: title}
 	if err := r.db.WithContext(ctx).Create(&model).Error; err != nil {
 		return conversation.Session{}, fmt.Errorf("create session: %w", err)
 	}
 	return mapSession(model), nil
 }
 
-func (r *Repository) ListSessions(ctx context.Context) ([]conversation.Session, error) {
+func (r *Repository) ListSessions(ctx context.Context, userID uint64) ([]conversation.Session, error) {
 	var models []sessionModel
 	if err := r.db.WithContext(ctx).
+		Where("user_id = ?", userID).
 		Order("updated_at DESC").
 		Order("id DESC").
 		Find(&models).Error; err != nil {
@@ -95,9 +90,9 @@ func (r *Repository) ListSessions(ctx context.Context) ([]conversation.Session, 
 	return sessions, nil
 }
 
-func (r *Repository) GetSession(ctx context.Context, sessionID uint64) (conversation.Session, error) {
+func (r *Repository) GetSession(ctx context.Context, userID, sessionID uint64) (conversation.Session, error) {
 	var model sessionModel
-	err := r.db.WithContext(ctx).First(&model, sessionID).Error
+	err := r.db.WithContext(ctx).Where("user_id = ?", userID).First(&model, sessionID).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return conversation.Session{}, conversation.ErrSessionNotFound
 	}
@@ -107,10 +102,10 @@ func (r *Repository) GetSession(ctx context.Context, sessionID uint64) (conversa
 	return mapSession(model), nil
 }
 
-func (r *Repository) ListMessages(ctx context.Context, sessionID uint64) ([]conversation.Message, error) {
+func (r *Repository) ListMessages(ctx context.Context, userID, sessionID uint64) ([]conversation.Message, error) {
 	var models []messageModel
 	if err := r.db.WithContext(ctx).
-		Where("session_id = ?", sessionID).
+		Where("session_id = ? AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = messages.session_id AND sessions.user_id = ?)", sessionID, userID).
 		Order("created_at ASC").
 		Order("id ASC").
 		Find(&models).Error; err != nil {
@@ -125,6 +120,7 @@ func (r *Repository) ListMessages(ctx context.Context, sessionID uint64) ([]conv
 
 func (r *Repository) CreateTurn(
 	ctx context.Context,
+	userID uint64,
 	sessionID uint64,
 	question string,
 	modelName string,
@@ -154,7 +150,7 @@ func (r *Repository) CreateTurn(
 		}
 
 		result := tx.Model(&sessionModel{}).
-			Where("id = ?", sessionID).
+			Where("id = ? AND user_id = ?", sessionID, userID).
 			Updates(map[string]any{
 				"context_version": gorm.Expr("context_version + 1"),
 				"updated_at":      time.Now().UTC(),
@@ -180,6 +176,7 @@ func (r *Repository) CreateTurn(
 
 func (r *Repository) FinalizeAssistant(
 	ctx context.Context,
+	userID uint64,
 	messageID uint64,
 	content string,
 	status conversation.MessageStatus,
@@ -193,10 +190,11 @@ func (r *Repository) FinalizeAssistant(
 	result := r.db.WithContext(ctx).
 		Model(&messageModel{}).
 		Where(
-			"id = ? AND role = ? AND status = ?",
+			"id = ? AND role = ? AND status = ? AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = messages.session_id AND sessions.user_id = ?)",
 			messageID,
 			conversation.RoleAssistant,
 			conversation.MessageStatusPending,
+			userID,
 		).
 		Updates(map[string]any{
 			"content": content,
@@ -214,6 +212,7 @@ func (r *Repository) FinalizeAssistant(
 func mapSession(model sessionModel) conversation.Session {
 	return conversation.Session{
 		ID:             model.ID,
+		UserID:         model.UserID,
 		Title:          model.Title,
 		ContextVersion: model.ContextVersion,
 		CreatedAt:      model.CreatedAt,

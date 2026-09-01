@@ -11,6 +11,7 @@ import (
 
 	"ai_go/internal/conversation"
 	"ai_go/internal/database"
+	"ai_go/internal/database/mysqlmigration"
 	"ai_go/internal/store/mysqlstore"
 )
 
@@ -20,8 +21,9 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	const ownerID uint64 = 3001
 
-	db, sqlDB, err := database.OpenMySQL(ctx, database.MySQLConfig{
+	databaseConfig := database.MySQLConfig{
 		Host:            integrationEnv("MYSQL_HOST", "127.0.0.1"),
 		Port:            integrationPort(t),
 		Database:        integrationEnv("MYSQL_DATABASE", "ai_go"),
@@ -31,21 +33,22 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 		MaxOpenConns:    4,
 		MaxIdleConns:    2,
 		ConnMaxLifetime: 5 * time.Minute,
-	})
+	}
+	if err := mysqlmigration.Up(ctx, databaseConfig); err != nil {
+		t.Fatalf("mysqlmigration.Up() error = %v", err)
+	}
+	db, sqlDB, err := database.OpenMySQL(ctx, databaseConfig)
 	if err != nil {
 		t.Fatalf("OpenMySQL() error = %v", err)
 	}
 	defer sqlDB.Close()
-	if err := mysqlstore.Migrate(ctx, db); err != nil {
-		t.Fatalf("Migrate() error = %v", err)
-	}
 	repository, err := mysqlstore.New(db)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
 
 	title := fmt.Sprintf("integration-%d", time.Now().UnixNano())
-	session, err := repository.CreateSession(ctx, title)
+	session, err := repository.CreateSession(ctx, ownerID, title)
 	if err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
 	}
@@ -53,20 +56,26 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 		db.Exec("DELETE FROM messages WHERE session_id = ?", session.ID)
 		db.Exec("DELETE FROM sessions WHERE id = ?", session.ID)
 	}()
-	if session.ID == 0 || session.Title != title {
+	if session.ID == 0 || session.UserID != ownerID || session.Title != title {
 		t.Fatalf("session = %+v", session)
 	}
 
-	loaded, err := repository.GetSession(ctx, session.ID)
+	loaded, err := repository.GetSession(ctx, ownerID, session.ID)
 	if err != nil || loaded.Title != title {
 		t.Fatalf("GetSession() = %+v, %v", loaded, err)
 	}
-	if _, err := repository.GetSession(ctx, ^uint64(0)); !errors.Is(err, conversation.ErrSessionNotFound) {
+	if _, err := repository.GetSession(ctx, ownerID+1, session.ID); !errors.Is(err, conversation.ErrSessionNotFound) {
+		t.Fatalf("cross-user GetSession() error = %v, want ErrSessionNotFound", err)
+	}
+	if _, _, _, err := repository.CreateTurn(ctx, ownerID+1, session.ID, "forbidden", "fake"); !errors.Is(err, conversation.ErrSessionNotFound) {
+		t.Fatalf("cross-user CreateTurn() error = %v, want ErrSessionNotFound", err)
+	}
+	if _, err := repository.GetSession(ctx, ownerID, ^uint64(0)); !errors.Is(err, conversation.ErrSessionNotFound) {
 		t.Fatalf("GetSession(missing) error = %v", err)
 	}
 
 	question := "你好，解释 **Go context**。"
-	userMessage, assistantMessage, contextVersion, err := repository.CreateTurn(ctx, session.ID, question, "fake")
+	userMessage, assistantMessage, contextVersion, err := repository.CreateTurn(ctx, ownerID, session.ID, question, "fake")
 	if err != nil {
 		t.Fatalf("CreateTurn() error = %v", err)
 	}
@@ -79,23 +88,23 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 	}
 	answer := "Context 用于传递取消和截止时间。"
 	if err := repository.FinalizeAssistant(
-		ctx,
+		ctx, ownerID,
+
 		assistantMessage.ID,
 		answer,
-		conversation.MessageStatusCompleted,
-	); err != nil {
+		conversation.MessageStatusCompleted); err != nil {
 		t.Fatalf("FinalizeAssistant() error = %v", err)
 	}
 	if err := repository.FinalizeAssistant(
-		ctx,
+		ctx, ownerID,
+
 		assistantMessage.ID,
 		"again",
-		conversation.MessageStatusCompleted,
-	); !errors.Is(err, conversation.ErrMessageStateConflict) {
+		conversation.MessageStatusCompleted); !errors.Is(err, conversation.ErrMessageStateConflict) {
 		t.Fatalf("second FinalizeAssistant() error = %v", err)
 	}
 
-	messages, err := repository.ListMessages(ctx, session.ID)
+	messages, err := repository.ListMessages(ctx, ownerID, session.ID)
 	if err != nil {
 		t.Fatalf("ListMessages() error = %v", err)
 	}
@@ -111,14 +120,14 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 		t.Fatalf("assistant message = %+v", messages[1])
 	}
 
-	_, interruptedAssistant, _, err := repository.CreateTurn(ctx, session.ID, "会被重启中断的问题", "fake")
+	_, interruptedAssistant, _, err := repository.CreateTurn(ctx, ownerID, session.ID, "会被重启中断的问题", "fake")
 	if err != nil {
 		t.Fatalf("CreateTurn(interrupted) error = %v", err)
 	}
 	if err := mysqlstore.RecoverPendingMessages(ctx, db); err != nil {
 		t.Fatalf("RecoverPendingMessages() error = %v", err)
 	}
-	messages, err = repository.ListMessages(ctx, session.ID)
+	messages, err = repository.ListMessages(ctx, ownerID, session.ID)
 	if err != nil {
 		t.Fatalf("ListMessages(after recovery) error = %v", err)
 	}
@@ -128,7 +137,7 @@ func TestRepositoryAgainstMySQL(t *testing.T) {
 		t.Fatalf("recovered assistant message = %+v", messages)
 	}
 
-	sessions, err := repository.ListSessions(ctx)
+	sessions, err := repository.ListSessions(ctx, ownerID)
 	if err != nil {
 		t.Fatalf("ListSessions() error = %v", err)
 	}

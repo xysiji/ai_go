@@ -16,6 +16,8 @@ $apiStderr = Join-Path $temporaryRoot "api.stderr.log"
 $demoFixture = Join-Path $temporaryRoot "standard_project_demo.md"
 $startedProcess = $null
 $document = $null
+$accessToken = $null
+$authHeaders = @{}
 
 function Set-DefaultEnvironment([string]$Name, [string]$Value) {
     if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($Name, "Process"))) {
@@ -58,6 +60,7 @@ function Invoke-Stream([uint64]$SessionID, [string]$Question, [bool]$UseRAG, [do
     $arguments = @(
         "-sS", "-N",
         "-H", "Content-Type: application/json; charset=utf-8",
+        "-H", "Authorization: Bearer $accessToken",
         "--data-binary", "@$requestPath"
     )
     if ($MaxTime -gt 0) {
@@ -89,13 +92,16 @@ try {
     Push-Location $repoRoot
     try {
         Write-Host "[1/9] Starting Docker dependencies..."
-        & docker compose up -d --wait
+        & docker compose up -d --wait mysql redis
         if ($LASTEXITCODE -ne 0) {
             throw "docker compose up failed"
         }
 
         Set-DefaultEnvironment "APP_NAME" "ai_go"
         Set-DefaultEnvironment "HTTP_PORT" "8080"
+        Set-DefaultEnvironment "AUTH_JWT_SECRET" "ai_go_demo_only_0123456789abcdef0123456789"
+        Set-DefaultEnvironment "AUTH_BOOTSTRAP_USERNAME" "legacy-demo-owner"
+        Set-DefaultEnvironment "AUTH_BOOTSTRAP_PASSWORD" "legacy-demo-password"
         Set-DefaultEnvironment "MYSQL_PASSWORD" "ai_go_dev_password"
         Set-DefaultEnvironment "REDIS_PASSWORD" "ai_go_redis_dev_password"
         Set-DefaultEnvironment "DOCUMENT_ROOT" (Join-Path $repoRoot "uploads")
@@ -132,9 +138,20 @@ try {
         Wait-Health 30
         Write-Host "[3/9] Health check passed."
 
+        $demoUsername = "demo-" + $runID.Substring(0, 12)
+        $demoPassword = "Demo-password-" + $runID
+        $auth = Invoke-RestMethod `
+            -Method Post `
+            -Uri "$BaseUrl/api/v1/auth/register" `
+            -ContentType "application/json" `
+            -Body (@{ username = $demoUsername; password = $demoPassword } | ConvertTo-Json -Compress)
+        $accessToken = [string]$auth.access_token
+        $authHeaders = @{ Authorization = "Bearer $accessToken" }
+
         $session = Invoke-RestMethod `
             -Method Post `
             -Uri "$BaseUrl/api/v1/sessions" `
+            -Headers $authHeaders `
             -ContentType "application/json" `
             -Body '{"title":"Stage 7 automated demo"}'
         $sessionID = [uint64]$session.id
@@ -148,6 +165,7 @@ try {
 
         Write-Host "[5/9] Uploading an isolated copy of the standard RAG fixture..."
         $uploadJSON = & curl.exe -sS `
+            -H "Authorization: Bearer $accessToken" `
             -F "file=@$demoFixture;type=text/markdown" `
             "$BaseUrl/api/v1/documents"
         if ($LASTEXITCODE -ne 0) {
@@ -185,7 +203,7 @@ try {
             throw "cancelled curl exit code was $cancelExit, want 28"
         }
         Start-Sleep -Milliseconds 500
-        $history = Invoke-RestMethod -Method Get -Uri "$BaseUrl/api/v1/sessions/$sessionID/messages"
+        $history = Invoke-RestMethod -Method Get -Uri "$BaseUrl/api/v1/sessions/$sessionID/messages" -Headers $authHeaders
         $lastMessage = $history.messages | Select-Object -Last 1
         if ($lastMessage.role -ne "assistant" -or $lastMessage.status -ne "cancelled") {
             throw "cancelled assistant was not persisted correctly: $($lastMessage | ConvertTo-Json -Compress)"
@@ -196,7 +214,7 @@ try {
     finally {
         if ($null -ne $document -and $null -ne $document.id) {
             try {
-                Invoke-RestMethod -Method Delete -Uri "$BaseUrl/api/v1/documents/$($document.id)" | Out-Null
+                Invoke-RestMethod -Method Delete -Uri "$BaseUrl/api/v1/documents/$($document.id)" -Headers $authHeaders | Out-Null
             }
             catch {
                 Write-Warning "could not delete demo document: $($_.Exception.Message)"

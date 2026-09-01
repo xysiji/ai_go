@@ -43,7 +43,10 @@ func NewRetriever(embedder embedding.Embedder, store vectorstore.Searcher, confi
 	return &Retriever{embedder: embedder, store: store, config: config}, nil
 }
 
-func (r *Retriever) Retrieve(ctx context.Context, question string) ([]grounding.Source, error) {
+func (r *Retriever) Retrieve(ctx context.Context, userID uint64, question string) ([]grounding.Source, error) {
+	if userID == 0 {
+		return nil, ErrQuestionMissing
+	}
 	question = strings.TrimSpace(question)
 	if question == "" {
 		return nil, ErrQuestionMissing
@@ -52,7 +55,7 @@ func (r *Retriever) Retrieve(ctx context.Context, question string) ([]grounding.
 	if err != nil {
 		return nil, fmt.Errorf("embed RAG query: %w", err)
 	}
-	results, err := r.store.Search(ctx, queryVector, r.config.CandidateK)
+	results, err := r.store.Search(ctx, userID, queryVector, r.config.CandidateK)
 	if err != nil {
 		return nil, fmt.Errorf("search RAG vectors: %w", err)
 	}
@@ -60,7 +63,7 @@ func (r *Retriever) Retrieve(ctx context.Context, question string) ([]grounding.
 	selected := make([]candidate, 0, r.config.MaxSources)
 	seen := make(map[string]struct{}, r.config.MaxSources)
 	for _, result := range results {
-		if math.IsNaN(result.Score) || math.IsInf(result.Score, 0) || result.Score < r.config.MinSimilarity {
+		if result.Metadata.UserID != userID || math.IsNaN(result.Score) || math.IsInf(result.Score, 0) || result.Score < r.config.MinSimilarity {
 			continue
 		}
 		if _, duplicate := seen[result.Metadata.ChunkID]; duplicate {
@@ -77,7 +80,7 @@ func (r *Retriever) Retrieve(ctx context.Context, question string) ([]grounding.
 	}
 
 	if r.config.NeighborWindow > 0 && len(selected) < r.config.MaxSources {
-		neighbors, err := r.adjacentCandidates(ctx, selected, seen)
+		neighbors, err := r.adjacentCandidates(ctx, userID, selected, seen)
 		if err != nil {
 			return nil, err
 		}
@@ -110,6 +113,7 @@ type candidate struct {
 
 func (r *Retriever) adjacentCandidates(
 	ctx context.Context,
+	userID uint64,
 	primaries []candidate,
 	seen map[string]struct{},
 ) ([]candidate, error) {
@@ -119,7 +123,7 @@ func (r *Retriever) adjacentCandidates(
 		chunks, found := byDocument[primary.metadata.DocumentID]
 		if !found {
 			var err error
-			chunks, err = r.store.ListDocumentChunks(ctx, primary.metadata.DocumentID)
+			chunks, err = r.store.ListDocumentChunks(ctx, userID, primary.metadata.DocumentID)
 			if err != nil {
 				return nil, fmt.Errorf("load adjacent RAG chunks: %w", err)
 			}
@@ -131,7 +135,7 @@ func (r *Retriever) adjacentCandidates(
 			}
 			ordinal := primary.metadata.Ordinal + offset
 			for _, chunk := range chunks {
-				if chunk.Ordinal != ordinal {
+				if chunk.UserID != userID || chunk.Ordinal != ordinal {
 					continue
 				}
 				if _, exists := seen[chunk.ChunkID]; exists {
